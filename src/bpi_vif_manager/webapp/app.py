@@ -24,7 +24,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from bpi_vif_manager.webapp import exporter, localfs, monitor
+from bpi_vif_manager.webapp import exporter, i18n, localfs, monitor
 from bpi_vif_manager.webapp.device_api import build_device_router, err, ok
 from bpi_vif_manager.webapp.devices import DeviceRecord
 from bpi_vif_manager.webapp.fleet import (
@@ -132,7 +132,8 @@ class FleetSimStartBody(FleetScopedActionBody):
     """Body of ``POST /api/fleet/sim/start``: fan out one simulation start."""
 
     client_type: Literal["wired", "wireless"] = "wired"
-    url: str
+    url: str = ""
+    urls: list[str] = Field(default_factory=list)
     rate_limit_mbps: float = Field(default=1.0, ge=0.1)
     indices: list[int] | Literal["all"] = "all"
 
@@ -452,13 +453,19 @@ def create_app(fleet: FleetManager) -> FastAPI:
 
     @app.post("/api/fleet/sim/start")
     def fleet_sim_start(body: FleetSimStartBody) -> JSONResponse:
+        if not body.urls and not body.url.strip():
+            return err(i18n.tr("sim_url_required", fleet.language), code="sim_url_required")
         # Fanout snapshots the explicit selection (or the legacy shared scope) before queuing.
         def _start() -> dict:
             job = fleet.fanout(
                 "fleet_sim_start",
                 lambda s: {
                     **s.simulation_start(
-                        body.client_type, body.url, body.rate_limit_mbps, body.indices
+                        body.client_type,
+                        body.url,
+                        body.rate_limit_mbps,
+                        body.indices,
+                        urls=body.urls,
                     ),
                     "started_at": time.time(),
                 },

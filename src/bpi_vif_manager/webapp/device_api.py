@@ -88,7 +88,8 @@ class CaptureStopBody(BaseModel):
 
 class SimulationStartBody(BaseModel):
     type: str = "download"
-    url: str
+    url: str = ""
+    urls: list[str] = Field(default_factory=list)
     rate_limit_mbps: float = Field(default=1.0, ge=0.1)
     indices: list[int] | Literal["all"] = "all"
     client_type: Literal["wired", "wireless"] = "wired"
@@ -384,8 +385,16 @@ def build_device_router(fleet: FleetManager) -> APIRouter:
         s = fleet.session(device_id)
         if body.type != "download":
             return err(s.tr("sim_unknown_type", type=body.type), code="sim_unknown_type")
+        if not body.urls and not body.url.strip():
+            return err(s.tr("sim_url_required"), code="sim_url_required")
         return ok(
-            s.simulation_start(body.client_type, body.url, body.rate_limit_mbps, body.indices)
+            s.simulation_start(
+                body.client_type,
+                body.url,
+                body.rate_limit_mbps,
+                body.indices,
+                urls=body.urls,
+            )
         )
 
     @router.post("/simulation/stop")

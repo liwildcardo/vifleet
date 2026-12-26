@@ -32,7 +32,7 @@ import {
 } from '../fleet-api';
 import { useFleet } from '../fleet-context';
 import { runAcross, type RunResult } from '../fleet-run';
-import { downloadPresets } from '../data/downloadPresets';
+import { buildPresetSimulationConfig } from '../simulation-config';
 import { downloadCsv, fileStamp, toCsv } from '../exportCsv';
 import { useI18n } from '../i18n';
 import { clientRowKey, useScopedStatus } from '../use-scoped-status';
@@ -349,7 +349,7 @@ export default function WiredTab({ onNavigate }: WiredTabProps): JSX.Element {
   // ── Simulate selected clients (legacy SimPanel "Run Selected") ──
   // Selection is grouped per device by `useScopedStatus`; one per-device
   // `/simulation/start` call per group carries that device's own indices.
-  const onSimulateSelected = async (url: string, rateLimitMbps: number) => {
+  const onSimulateSelected = async (urls: string[], rateLimitMbps: number) => {
     setSimOpen(false);
     if (busy || selectedByDevice.size === 0) return;
     const groups = selectedByDevice;
@@ -362,10 +362,8 @@ export default function WiredTab({ onNavigate }: WiredTabProps): JSX.Element {
       const results = await runAcross(ids, (id) =>
         apiStartSimulation(id, {
           type: 'download',
-          url,
-          rate_limit_mbps: rateLimitMbps,
-          indices: groups.get(id) ?? [],
-          client_type: 'wired',
+          ...buildPresetSimulationConfig('wired', rateLimitMbps, groups.get(id) ?? []),
+          urls,
         })
       );
       const okIds = results.filter((r) => r.ok).map((r) => r.id);
@@ -620,10 +618,9 @@ export default function WiredTab({ onNavigate }: WiredTabProps): JSX.Element {
         open={simOpen}
         clientType="wired"
         groups={selectedByDevice}
-        defaultUrl={lastSimConfig?.url ?? downloadPresets[0]?.url ?? ''}
         defaultRate={lastSimConfig?.rate_limit_mbps ?? 1}
         onCancel={() => setSimOpen(false)}
-        onStart={(url, rate) => void onSimulateSelected(url, rate)}
+        onStart={(urls, rate) => void onSimulateSelected(urls, rate)}
       />
 
       {content}

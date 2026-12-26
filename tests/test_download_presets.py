@@ -78,19 +78,15 @@ def test_static_bundle_matches_catalog():
         assert p["url"] in bundle, f"stale bundle (rebuild webui): missing {p['url']}"
 
 
-def test_default_url_is_in_catalog():
-    """The simulation default must come from the verified catalog, not a raw URL.
-
-    The old single-device ``SimPanel.tsx`` (which hardcoded ``DEFAULT_URL``) was
-    removed in the fleet refactor; the new page derives its default from
-    ``downloadPresets[0]`` and falls back to it when no last-run config exists.
-    """
-    text = (ROOT / "webui" / "src" / "components" / "SimulationTab.tsx").read_text(
+def test_simulation_uses_verified_random_preset_pool():
+    """Every UI start must use the complete audited pool, never one manual URL."""
+    tab = (ROOT / "webui" / "src" / "components" / "SimulationTab.tsx").read_text(
         encoding="utf-8"
     )
-    assert re.search(r"DEFAULT_URL\s*=\s*downloadPresets\[0\]\?\.url", text), (
-        "SimulationTab must derive DEFAULT_URL from downloadPresets[0]"
-    )
-    assert re.search(r"\?\?\s*DEFAULT_URL\b", text), "DEFAULT_URL must be used as the fallback"
+    helper = (ROOT / "webui" / "src" / "simulation-config.ts").read_text(encoding="utf-8")
+    assert "buildPresetSimulationConfig" in tab
+    assert "presetDownloadUrls" in helper
+    assert "downloadPresets.length === 0" in tab
     presets = load_presets()
-    assert presets, "verified preset catalog is empty"
+    assert len(presets) >= 15, "verified preset catalog is incomplete"
+    assert len({preset["url"] for preset in presets}) == len(presets)

@@ -163,6 +163,11 @@ export interface SimRow {
   state: SimState;
   bytes: number;
   speed_bps: number;
+  /** Continuous device-side workers expose per-file counters. */
+  completed_downloads?: number;
+  failed_downloads?: number;
+  current_file?: string;
+  last_exit_code?: number | null;
 }
 
 export interface SimStatus {

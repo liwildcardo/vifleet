@@ -9,7 +9,7 @@
     "typecheck": "tsc --noEmit",
     "preview": "vite preview",
     "test:scope": "node scripts/scope-reducers.test.mjs",
-    "test:web": "node scripts/scope-reducers.test.mjs && node scripts/monitor-data.test.mjs && node scripts/fleet-run.test.mjs && node scripts/chart-utils.test.mjs && node scripts/capture-merge.test.mjs && node scripts/fleet-merge.test.mjs && node scripts/simulation-count.test.mjs && node scripts/dut-verdict-list.test.mjs && node scripts/logs-tab-verdict.test.mjs && node scripts/report-result-card.test.mjs && node scripts/monitor-report.test.mjs && node scripts/wireless-credentials.test.mjs && node scripts/markdown-gfm.test.mjs"
+    "test:web": "node scripts/scope-reducers.test.mjs && node scripts/monitor-data.test.mjs && node scripts/fleet-run.test.mjs && node scripts/chart-utils.test.mjs && node scripts/capture-merge.test.mjs && node scripts/fleet-merge.test.mjs && node scripts/simulation-count.test.mjs && node scripts/simulation-config.test.mjs && node scripts/dut-verdict-list.test.mjs && node scripts/logs-tab-verdict.test.mjs && node scripts/report-result-card.test.mjs && node scripts/monitor-report.test.mjs && node scripts/wireless-credentials.test.mjs && node scripts/markdown-gfm.test.mjs"
   },
   "dependencies": {
     "@ant-design/icons": "^5.5.1",

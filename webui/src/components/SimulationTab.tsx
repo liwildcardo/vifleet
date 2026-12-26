@@ -3,9 +3,8 @@
  * (Task 11).
  *
  * One form configures every device in scope: client type (wired/wireless), the
- * download URL (preset list from `downloadPresets`, first entry by default) and
- * the per-client rate limit. Starting calls the backend fan-out
- * `apiFleetSimStart({client_type, url, rate_limit_mbps, indices: 'all'})`, so
+ * verified preset pool and the per-client rate limit. Starting calls the backend
+ * fan-out `apiFleetSimStart({client_type, urls, rate_limit_mbps, indices: 'all'})`, so
  * the job result carries one entry per device:
  *   `per_device[id] = {state: 'done'|'error', result: {started, queued,
  *   started_at}, error, started_at}`.
@@ -35,7 +34,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   App as AntdApp,
   Button,
-  Input,
   InputNumber,
   Select,
   Table,
@@ -60,6 +58,7 @@ import { runErrorText, type RunResult } from '../fleet-run';
 import { downloadPresets } from '../data/downloadPresets';
 import { formatSize } from '../format';
 import { useI18n } from '../i18n';
+import { buildPresetSimulationConfig } from '../simulation-config';
 import { clientCountFor } from '../simulation-count';
 import { fitColumnWidths, useTableWidth } from '../use-table-width';
 import type { PageKey } from './NavRail';
@@ -70,8 +69,6 @@ import StatusChip, { type ChipTone } from './StatusChip';
 
 const { Text } = Typography;
 
-/** Default URL = first verified preset (old SimPanel's `DEFAULT_URL`). */
-const DEFAULT_URL = downloadPresets[0]?.url ?? '';
 /** Minimum table width; the columns scale to the wrapper above it. */
 const MIN_TABLE_WIDTH = 860;
 /** AntD's expand column width, reserved before scaling the data columns. */
@@ -326,7 +323,6 @@ export default function SimulationTab({ onNavigate }: SimulationTabProps): JSX.E
   const [clientType, setClientType] = useState<SimClientType>(
     () => lastSimConfig?.client_type ?? 'wired'
   );
-  const [url, setUrl] = useState(() => lastSimConfig?.url ?? DEFAULT_URL);
   const [rate, setRate] = useState<number>(() => lastSimConfig?.rate_limit_mbps ?? 1);
   const [busy, setBusy] = useState<'start' | 'stop' | null>(null);
   const [progress, setProgress] = useState<SimProgressMap>({});
@@ -474,8 +470,7 @@ export default function SimulationTab({ onNavigate }: SimulationTabProps): JSX.E
   // ── Actions ──
   const onStart = async () => {
     if (busy || scopedIds.length === 0) return;
-    const cleanUrl = url.trim();
-    if (!cleanUrl) {
+    if (downloadPresets.length === 0) {
       message.warning(t('sim_url_required'));
       return;
     }
@@ -484,12 +479,7 @@ export default function SimulationTab({ onNavigate }: SimulationTabProps): JSX.E
       return;
     }
     const type = clientType;
-    const cfg: SimConfig = {
-      client_type: type,
-      url: cleanUrl,
-      rate_limit_mbps: rate,
-      indices: 'all',
-    };
+    const cfg: SimConfig = buildPresetSimulationConfig(type, rate, 'all');
     setBusy('start');
     setRunResults(null);
     try {
@@ -755,6 +745,26 @@ export default function SimulationTab({ onNavigate }: SimulationTabProps): JSX.E
         onHeaderCell: () => ({ className: 'mono' }),
       },
       {
+        title: t('sim_col_current_file'),
+        dataIndex: 'current_file',
+        key: 'current_file',
+        render: (value: string | undefined) => (
+          <span title={value}>{value || '—'}</span>
+        ),
+      },
+      {
+        title: t('sim_col_cycles'),
+        key: 'cycles',
+        render: (_value: unknown, row: SimClientRow) => (
+          <span className="mono">
+            {t('sim_cycle_counts', {
+              ok: row.completed_downloads ?? 0,
+              failed: row.failed_downloads ?? 0,
+            })}
+          </span>
+        ),
+      },
+      {
         title: t('client_status'),
         dataIndex: 'state',
         key: 'state',
@@ -821,7 +831,7 @@ export default function SimulationTab({ onNavigate }: SimulationTabProps): JSX.E
           columns={clientColumns}
           dataSource={row.rows.map((item) => ({ ...item, deviceId: row.id }))}
           pagination={false}
-          scroll={{ x: 740 }}
+          scroll={{ x: 920 }}
         />
       )}
     </div>
@@ -903,34 +913,9 @@ export default function SimulationTab({ onNavigate }: SimulationTabProps): JSX.E
               options={[{ value: 'download', label: t('sim_type_download') }]}
             />
             <Text type="secondary">{t('sim_preset')}</Text>
-            <Select
-              className="sim__preset"
-              showSearch
-              placeholder={t('sim_preset_placeholder')}
-              optionFilterProp="label"
-              value={null}
-              onChange={(value) => {
-                if (typeof value === 'string' && value) setUrl(value);
-              }}
-              options={downloadPresets.map((preset) => ({
-                value: preset.url,
-                label: `${preset.site} · ${preset.name} · ${formatSize(preset.bytes)}`,
-              }))}
-              disabled={busy !== null}
-              aria-label={t('sim_preset')}
-            />
-          </div>
-          <div className="sim__form">
-            <Text type="secondary">{t('sim_url')}</Text>
-            <Input
-              className="sim__url"
-              value={url}
-              onChange={(e) => setUrl(e.target.value)}
-              disabled={busy !== null}
-              placeholder={t('sim_url_placeholder')}
-              status={url.trim() ? undefined : 'error'}
-              aria-label={t('sim_url')}
-            />
+            <Text className="sim__hint" data-sim-random-pool={downloadPresets.length}>
+              {t('sim_random_pool_hint', { count: downloadPresets.length })}
+            </Text>
           </div>
           <div className="sim__form">
             <Text type="secondary">{t('sim_rate_limit')}</Text>

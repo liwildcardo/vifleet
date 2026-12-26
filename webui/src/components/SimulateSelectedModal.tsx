@@ -5,17 +5,16 @@
  * single-device SimPanel also offered 开始所选. This small dialog restores that
  * capability: the selected client indices (grouped per device by
  * `useScopedStatus`) are started with one per-device `apiStartSimulation` call
- * through `runAcross`, so only the selected clients download. URL and rate
- * default to the last fleet-simulation config or the first verified download
- * preset (1 Mbps).
+ * through `runAcross`, so only the selected clients download. Every start uses
+ * the complete verified preset pool continuously; only the rate is configurable.
  */
 
 import { useEffect, useState } from 'react';
-import { App as AntdApp, Input, InputNumber, Modal, Select, Typography } from 'antd';
+import { App as AntdApp, InputNumber, Modal, Typography } from 'antd';
 import { downloadPresets } from '../data/downloadPresets';
-import { formatSize } from '../format';
 import { useI18n } from '../i18n';
 import type { SimClientType } from '../fleet-api';
+import { presetDownloadUrls } from '../simulation-config';
 
 const { Text } = Typography;
 
@@ -24,34 +23,29 @@ export interface SimulateSelectedModalProps {
   clientType: SimClientType;
   /** Selected client indices grouped per device (selection snapshot). */
   groups: Map<string, number[]>;
-  defaultUrl: string;
   defaultRate: number;
   onCancel: () => void;
   /** Parent closes the modal and runs the per-device fan-out. */
-  onStart: (url: string, rateLimitMbps: number) => void;
+  onStart: (urls: string[], rateLimitMbps: number) => void;
 }
 
 export default function SimulateSelectedModal({
   open,
   clientType,
   groups,
-  defaultUrl,
   defaultRate,
   onCancel,
   onStart,
 }: SimulateSelectedModalProps): JSX.Element {
   const { t } = useI18n();
   const { message } = AntdApp.useApp();
-  const [url, setUrl] = useState(defaultUrl);
   const [rate, setRate] = useState(defaultRate);
 
-  // Opening the dialog always starts from the current defaults (last fleet sim
-  // config, or the first verified preset at 1 Mbps).
+  // Opening the dialog always starts from the current rate default.
   useEffect(() => {
     if (!open) return;
-    setUrl(defaultUrl);
     setRate(defaultRate);
-  }, [open, defaultUrl, defaultRate]);
+  }, [open, defaultRate]);
 
   const clients = [...groups.values()].reduce((sum, indices) => sum + indices.length, 0);
   const devices = groups.size;
@@ -59,8 +53,7 @@ export default function SimulateSelectedModal({
     clientType === 'wired' ? t('sim_client_type_wired') : t('sim_client_type_wireless');
 
   const submit = () => {
-    const cleanUrl = url.trim();
-    if (!cleanUrl) {
+    if (downloadPresets.length === 0) {
       message.warning(t('sim_url_required'));
       return;
     }
@@ -68,7 +61,7 @@ export default function SimulateSelectedModal({
       message.warning(t('sim_rate_invalid'));
       return;
     }
-    onStart(cleanUrl, rate);
+    onStart(presetDownloadUrls(), rate);
   };
 
   return (
@@ -90,33 +83,9 @@ export default function SimulateSelectedModal({
 
         <div className="sim__form">
           <Text type="secondary">{t('sim_preset')}</Text>
-          <Select
-            className="sim__preset"
-            showSearch
-            placeholder={t('sim_preset_placeholder')}
-            optionFilterProp="label"
-            value={null}
-            onChange={(value) => {
-              if (typeof value === 'string' && value) setUrl(value);
-            }}
-            options={downloadPresets.map((preset) => ({
-              value: preset.url,
-              label: `${preset.site} · ${preset.name} · ${formatSize(preset.bytes)}`,
-            }))}
-            aria-label={t('sim_preset')}
-          />
-        </div>
-        <div className="sim__form">
-          <Text type="secondary">{t('sim_url')}</Text>
-          <Input
-            className="sim__url"
-            value={url}
-            onChange={(e) => setUrl(e.target.value)}
-            placeholder={t('sim_url_placeholder')}
-            status={url.trim() ? undefined : 'error'}
-            aria-label={t('sim_url')}
-            data-sim-selected-url="1"
-          />
+          <Text className="sim__hint" data-sim-selected-pool={downloadPresets.length}>
+            {t('sim_random_pool_hint', { count: downloadPresets.length })}
+          </Text>
         </div>
         <div className="sim__form">
           <Text type="secondary">{t('sim_rate_limit')}</Text>

@@ -532,6 +532,35 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "en": "Simulation started: {count} client(s) -> {url}",
         "zh": "仿真开始：{count} 个客户端 -> {url}",
     },
+    "sim_started_continuous": {
+        "en": (
+            "Continuous random download started: {count} client(s), "
+            "{presets} preset files, until stopped."
+        ),
+        "zh": "持续随机下载已启动：{count} 个客户端，{presets} 个预置文件，点击停止后结束。",
+    },
+    "sim_url_required": {
+        "en": "A download URL or preset pool is required.",
+        "zh": "需要下载链接或预置链接池。",
+    },
+    "sim_invalid_url": {
+        "en": "Invalid download URL: {error}",
+        "zh": "下载链接无效：{error}",
+    },
+    "sim_capacity_exhausted": {
+        "en": (
+            "Continuous simulation allows {limit} eligible clients per client type; "
+            "requested {eligible}, already running {running}."
+        ),
+        "zh": (
+            "持续仿真每类客户端最多 {limit} 个；本次请求 {eligible} 个，"
+            "已有 {running} 个运行。"
+        ),
+    },
+    "sim_stop_unconfirmed": {
+        "en": "Download stop was not confirmed; clients remain running: {error}",
+        "zh": "未确认下载已停止，客户端仍保持运行：{error}",
+    },
     "sim_queued": {
         "en": "{count} client(s) queued (concurrency cap {cap}).",
         "zh": "{count} 个客户端排队（并发上限 {cap}）。",

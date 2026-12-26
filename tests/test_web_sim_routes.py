@@ -311,6 +311,59 @@ def test_simulation_start_survives_policy_route_error(monkeypatch, tmp_path):
     assert wm.policy_route_calls == 1
 
 
+@pytest.mark.parametrize("client_type", ["wired", "wireless"])
+def test_start_with_url_pool_uses_continuous_simulation(monkeypatch, tmp_path, client_type):
+    client = make_client(monkeypatch, tmp_path)
+    connect(client)
+    fake = use_fake_ssh(monkeypatch)
+    if client_type == "wired":
+        give_wired_clients(client, [(0, "10.0.0.2")])
+    else:
+        give_wireless_clients(client, [(0, "10.0.1.2")])
+    urls = ["https://a.test/file-a", "https://b.test/file-b"]
+
+    body = sim_start(client, client_type=client_type, url="", urls=urls)
+
+    assert body["ok"] and body["data"]["started"] == 1
+    sim = client.session_under_test.simulations[client_type]
+    assert sim._continuous is True
+    assert sim._urls == tuple(urls)
+    launch = next(call for call in fake.calls if "--interface" in call)
+    assert all(url in launch for url in urls)
+    assert client.get(f"{BASE}/simulation/status", params={"client_type": client_type}).json()[
+        "data"
+    ]["rows"][0]["completed_downloads"] == 0
+
+
+def test_start_rejects_empty_url_and_pool_without_launching(monkeypatch, tmp_path):
+    client = make_client(monkeypatch, tmp_path)
+    connect(client)
+    fake = use_fake_ssh(monkeypatch)
+    give_wired_clients(client, [(0, "10.0.0.2")])
+
+    body = sim_start(client, url="", urls=[])
+
+    assert body["ok"] is False
+    assert body["error"]["code"] == "sim_url_required"
+    assert not any("--interface" in call for call in fake.calls)
+
+
+def test_continuous_capacity_error_is_exposed_to_client(monkeypatch, tmp_path):
+    from bpi_vif_manager.webapp import simulation as simulation_module
+
+    monkeypatch.setattr(simulation_module, "MAX_CONCURRENT", 1)
+    client = make_client(monkeypatch, tmp_path)
+    connect(client)
+    fake = use_fake_ssh(monkeypatch)
+    give_wired_clients(client, [(0, "10.0.0.2"), (1, "10.0.0.3")])
+
+    body = sim_start(client, url="", urls=["https://a.test/file"])
+
+    assert body["ok"] is False
+    assert body["error"]["code"] == "sim_capacity_exhausted"
+    assert not any("--interface" in call for call in fake.calls)
+
+
 # ---------------------------------------------------------------------------
 # Target resolution (Task 2): wireless eligibility + wired compatibility
 # ---------------------------------------------------------------------------

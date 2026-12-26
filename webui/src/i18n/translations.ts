@@ -376,6 +376,9 @@ export const translations: Translations = {
   sim_status_stopped: { en: 'Stopped', zh: '已停止' },
   sim_col_traffic: { en: 'Downloaded', zh: '已下载流量' },
   sim_col_speed: { en: 'Speed', zh: '瞬时速度' },
+  sim_col_current_file: { en: 'Current file', zh: '当前文件' },
+  sim_col_cycles: { en: 'File cycles', zh: '文件轮次' },
+  sim_cycle_counts: { en: '{ok} ok / {failed} failed', zh: '成功 {ok} / 失败 {failed}' },
   sim_delete_row: { en: 'Delete', zh: '删除' },
   sim_delete_row_failed: {
     en: 'Only finished entries can be deleted.',
@@ -687,7 +690,14 @@ export const translations: Translations = {
     en: 'This client type is already simulating on scoped devices — stop it before starting again.',
     zh: '所选客户端类型正在作用域内设备上仿真，请先停止后再开始。',
   },
-  sim_url_required: { en: 'Enter a download URL first.', zh: '请先填写下载链接。' },
+  sim_url_required: {
+    en: 'No verified preset download links are available.',
+    zh: '没有可用的预置下载链接。',
+  },
+  sim_random_pool_hint: {
+    en: 'Randomly downloads one of {count} verified preset files, then immediately continues with another until you click Stop.',
+    zh: '从 {count} 个已验证预置文件中随机下载一个，完成后立即继续随机下载另一个，直到点击停止。',
+  },
   sim_rate_invalid: {
     en: 'Per-client rate must be at least 0.1 Mbps.',
     zh: '单客户端限速至少为 0.1 Mbps。',

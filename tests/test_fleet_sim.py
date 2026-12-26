@@ -40,14 +40,16 @@ class FakeSimSession:
         self.device_id = device_id
         self.language = "en"
         self.start_calls: list[tuple] = []
+        self.url_pools: list[list[str] | None] = []
         self.stop_calls: list[str] = []
         self.start_error: Exception | None = None
 
     def set_language(self, lang: str) -> None:
         self.language = lang
 
-    def simulation_start(self, client_type, url, rate_limit_mbps, indices) -> dict:
+    def simulation_start(self, client_type, url, rate_limit_mbps, indices, *, urls=None) -> dict:
         self.start_calls.append((client_type, url, rate_limit_mbps, indices))
+        self.url_pools.append(urls)
         if self.start_error is not None:
             raise self.start_error
         return {"started": 1, "queued": 0}
@@ -166,6 +168,22 @@ def test_fleet_sim_start_forwards_payload_to_each_device(api: FleetApi):
         assert api.session(device_id).start_calls == [
             ("wireless", "http://mirror/other", 2.5, [0, 2])
         ]
+
+
+def test_fleet_sim_start_forwards_url_pool_to_each_device(api: FleetApi):
+    urls = ["https://a.test/file-a", "https://b.test/file-b"]
+    body = start_sim(api, url="", urls=urls)
+    assert body["ok"] is True, body
+    job = wait_job(api.client, body["data"]["job_id"])
+    assert job["state"] == "done", job
+    for device_id in api.ids:
+        assert api.session(device_id).url_pools == [urls]
+
+
+def test_fleet_sim_start_rejects_empty_url_and_pool(api: FleetApi):
+    body = start_sim(api, url="", urls=[])
+    assert body["ok"] is False
+    assert body["error"]["code"] == "sim_url_required"
 
 
 def test_fleet_sim_start_partial_failure_is_per_device(api: FleetApi):

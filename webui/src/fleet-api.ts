@@ -549,8 +549,10 @@ export interface StartSimulationPayload {
   /** Business type; only `download` exists today (backend default). */
   type?: string;
   url: string;
+  /** Full preset pool; non-empty values select continuous random downloads. */
+  urls: string[];
   rate_limit_mbps: number;
-  indices: number[] | 'all';
+  indices?: number[] | 'all';
   client_type: SimClientType;
 }
 
@@ -589,6 +591,7 @@ export function apiDeleteSimulationRow(
 export interface FleetSimStartPayload {
   client_type: SimClientType;
   url: string;
+  urls: string[];
   rate_limit_mbps: number;
   indices?: number[] | 'all';
 }

@@ -65,6 +65,7 @@ import {
   toggleDevice,
   type ScopeState,
 } from './scope';
+import { normalizeSimulationConfig, type PresetSimulationConfig } from './simulation-config';
 
 const MAX_LOGS = 1000;
 const SIM_CONFIG_STORAGE_KEY = 'bpi-fleet-last-sim';
@@ -79,12 +80,7 @@ export interface FleetLogItem extends LogEntry {
  * Last successfully started fleet-simulation config. The top bar replays it
  * without a trip to the simulation page; persisted under `bpi-fleet-last-sim`.
  */
-export interface SimConfig {
-  client_type: SimClientType;
-  url: string;
-  rate_limit_mbps: number;
-  indices?: number[] | 'all';
-}
+export interface SimConfig extends PresetSimulationConfig {}
 
 /**
  * Per-device start results of the most recent fleet simulation, one map per
@@ -179,22 +175,7 @@ function loadLastSimConfig(): SimConfig | null {
   try {
     const raw = localStorage.getItem(SIM_CONFIG_STORAGE_KEY);
     if (!raw) return null;
-    const parsed: unknown = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object') return null;
-    const obj = parsed as Record<string, unknown>;
-    if (obj.client_type !== 'wired' && obj.client_type !== 'wireless') return null;
-    if (typeof obj.url !== 'string' || !obj.url) return null;
-    if (typeof obj.rate_limit_mbps !== 'number' || !Number.isFinite(obj.rate_limit_mbps)) return null;
-    const indices =
-      obj.indices === 'all' || (Array.isArray(obj.indices) && obj.indices.every((i) => typeof i === 'number'))
-        ? (obj.indices as number[] | 'all')
-        : undefined;
-    return {
-      client_type: obj.client_type,
-      url: obj.url,
-      rate_limit_mbps: obj.rate_limit_mbps,
-      ...(indices === undefined ? {} : { indices }),
-    };
+    return normalizeSimulationConfig(JSON.parse(raw));
   } catch {
     return null;
   }

@@ -12,7 +12,7 @@ import math
 import re
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Literal
@@ -21,7 +21,7 @@ from uuid import uuid4
 from bpi_vif_manager.capture.capture_manager import CaptureManager
 from bpi_vif_manager.lan_ip import validate_lan_ip
 from bpi_vif_manager.models import VifConfig, VifStatus
-from bpi_vif_manager.simulation import DownloadTarget
+from bpi_vif_manager.simulation import DownloadTarget, normalize_download_urls
 from bpi_vif_manager.sta_compat import StaProfileError
 from bpi_vif_manager.ubus_client import UbusClient
 from bpi_vif_manager.webapp import i18n, localfs, ops
@@ -33,6 +33,7 @@ from bpi_vif_manager.webapp.report_model import ClientIdentity, normalize_mac
 from bpi_vif_manager.webapp.simulation import (
     MAX_CONCURRENT,
     SimulationBusyError,
+    SimulationCapacityError,
     SimulationSession,
     SimulationSshError,
     SimulationToolError,
@@ -2011,6 +2012,8 @@ class DeviceSession:
         url: str,
         rate_limit_mbps: float,
         indices: list[int] | Literal["all"],
+        *,
+        urls: Sequence[str] | None = None,
     ) -> dict:
         """Start one client type's simulation; return the runner's start result.
 
@@ -2020,6 +2023,13 @@ class DeviceSession:
         route used to emit, so fleet fan-out records them per device and the
         device route keeps its error envelope.
         """
+        if not urls and not url.strip():
+            raise SessionError(self.tr("sim_url_required"), code="sim_url_required")
+        try:
+            normalized_urls = normalize_download_urls(urls) if urls else None
+        except ValueError as error:
+            message = self.tr("sim_invalid_url", error=error)
+            raise SessionError(message, code="sim_invalid_url") from error
         if self._lan_ip_change_in_progress():
             raise SessionError(self.tr("lan_ip_busy"))
         sim = self.simulations.get(client_type)
@@ -2036,7 +2046,7 @@ class DeviceSession:
                 self.log("WARN", "policy_route_failed", error=e)
         try:
             targets = self.sim_targets(client_type, indices)
-            result = sim.start(targets, url, rate_limit_mbps)
+            result = sim.start(targets, url, rate_limit_mbps, urls=normalized_urls)
         except SimulationBusyError as e:
             self.log("WARN", "sim_busy")
             raise SessionError(self.tr("sim_busy"), code="sim_busy") from e
@@ -2046,7 +2056,32 @@ class DeviceSession:
         except SimulationSshError as e:
             self.log("ERROR", "sim_ssh_unreachable")
             raise SessionError(self.tr("sim_ssh_unreachable"), code="sim_ssh_unreachable") from e
-        self.log("INFO", "sim_started", count=result["started"], url=url)
+        except SimulationCapacityError as e:
+            self.log(
+                "WARN",
+                "sim_capacity_exhausted",
+                limit=e.limit,
+                eligible=e.eligible,
+                running=e.running,
+            )
+            raise SessionError(
+                self.tr(
+                    "sim_capacity_exhausted",
+                    limit=e.limit,
+                    eligible=e.eligible,
+                    running=e.running,
+                ),
+                code="sim_capacity_exhausted",
+            ) from e
+        if normalized_urls:
+            self.log(
+                "INFO",
+                "sim_started_continuous",
+                count=result["started"],
+                presets=len(normalized_urls),
+            )
+        else:
+            self.log("INFO", "sim_started", count=result["started"], url=url)
         if result["queued"]:
             self.log("INFO", "sim_queued", count=result["queued"], cap=MAX_CONCURRENT)
         return result
@@ -2056,7 +2091,13 @@ class DeviceSession:
         sim = self.simulations.get(client_type)
         if sim is None:
             return {"stopped": 0}
-        result = sim.stop()
+        try:
+            result = sim.stop()
+        except SimulationSshError as e:
+            self.log("ERROR", "sim_stop_unconfirmed", error=e)
+            raise SessionError(
+                self.tr("sim_stop_unconfirmed", error=e), code="sim_stop_unconfirmed"
+            ) from e
         if result["stopped"]:
             self.log("INFO", "sim_stopped", count=result["stopped"])
         return result
