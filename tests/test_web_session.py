@@ -19,9 +19,9 @@ from bpi_vif_manager.webapp.jobs import JobManager
 from bpi_vif_manager.webapp.monitor import MonitorStore
 from bpi_vif_manager.webapp.report_model import ClientIdentity, ConfiguredInventory
 from bpi_vif_manager.webapp.session import SessionError
-from bpi_vif_manager.webapp.simulation import SimulationSshError
+from bpi_vif_manager.webapp.simulation import SimulationSession, SimulationSshError
 from bpi_vif_manager.wireless_manager import WirelessManager
-from tests.test_web_simulation import FakeSsh
+from tests.test_web_simulation import BlockingFakeSsh, FakeSsh
 from tests.web_fakes import FakeUbusClient, FakeWiredManager, FakeWirelessManager
 
 # Sessions created by make_session are registered here so the autouse
@@ -313,6 +313,139 @@ def test_failed_stop_remains_stoppable_and_blocks_replacement_start(monkeypatch)
     old.stop_error = False
     assert s.simulation_stop("wired") == {"stopped": 1}
     assert old not in s._retired_simulations
+
+
+def test_device_shutdown_retries_after_simulation_stop_failure(monkeypatch):
+    s = make_connected(monkeypatch)
+    fake = fake_ssh(monkeypatch)
+    sim = SimulationSession(
+        "h",
+        "root",
+        s.events,
+        poll_interval=3600,
+        client_type="wired",
+        device_id=s.device_id,
+    )
+    sim._running = True
+    s.simulations = {"wired": sim}
+    fake.fail_stop = True
+
+    with pytest.raises(SessionError, match="not confirmed|stop was not confirmed"):
+        s.shutdown()
+    assert sim.running is True
+
+    fake.fail_stop = False
+    s.shutdown()
+
+    assert sim.running is False
+
+
+def test_device_shutdown_surfaces_wireless_cleanup_failure(monkeypatch):
+    s = make_connected(monkeypatch)
+    s.vif_indices = {"radio0": [0]}
+
+    def fail_cleanup():
+        raise RuntimeError("offline VIF cleanup failed")
+
+    monkeypatch.setattr(s.manager, "cleanup_all_vifs", fail_cleanup)
+
+    with pytest.raises(SessionError, match="offline VIF cleanup failed"):
+        s.shutdown()
+
+
+def test_retired_wireless_stop_does_not_affect_wired_control(monkeypatch):
+    s = make_connected(monkeypatch)
+    fake_ssh(monkeypatch)
+    wireless = SimulationSession(
+        "h",
+        "root",
+        s.events,
+        poll_interval=3600,
+        client_type="wireless",
+        device_id=s.device_id,
+    )
+    wireless._running = True
+    s.simulations = {"wireless": wireless}
+    monkeypatch.setattr(
+        wireless,
+        "stop",
+        lambda: (_ for _ in ()).throw(SimulationSshError("wireless stop failed")),
+    )
+    s.disconnect()
+
+    assert s.simulation_stop("wired") == {"stopped": 0}
+    assert wireless.running is True
+
+
+def test_shutdown_propagates_cancel_into_running_simulation_start(monkeypatch):
+    s = make_connected(monkeypatch)
+    fake = BlockingFakeSsh()
+    monkeypatch.setattr("bpi_vif_manager.webapp.simulation.ssh_exec", fake)
+    sim = SimulationSession(
+        "h",
+        "root",
+        s.events,
+        poll_interval=3600,
+        client_type="wired",
+        device_id=s.device_id,
+    )
+    s.simulations = {"wired": sim}
+    errors: list[BaseException] = []
+    monkeypatch.setattr(
+        s,
+        "sim_targets",
+        lambda *_args: [DownloadTarget(0, "wcl0", "10.0.0.2")],
+    )
+
+    def start():
+        try:
+            s.simulation_start("wired", "", 1.0, "all", urls=["https://a.test/file"])
+        except BaseException as error:
+            errors.append(error)
+
+    starter = threading.Thread(target=start)
+    shutdown = threading.Thread(target=s.shutdown)
+    starter.start()
+    assert fake.start_entered.wait(timeout=1)
+    shutdown.start()
+    try:
+        deadline = time.monotonic() + 1
+        while not sim._start_cancelled and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert sim._start_cancelled is True
+    finally:
+        fake.start_release.set()
+        starter.join(timeout=2)
+        shutdown.join(timeout=2)
+
+    assert errors
+    assert not any("--interface" in call for call in fake.calls)
+    assert sim.running is False
+
+
+def test_simulation_status_exposes_retired_stop_failure(monkeypatch):
+    s = make_connected(monkeypatch)
+    wireless = SimulationSession(
+        "h",
+        "root",
+        s.events,
+        poll_interval=3600,
+        client_type="wireless",
+        device_id=s.device_id,
+    )
+    wireless._running = True
+    s.simulations = {"wireless": wireless}
+    monkeypatch.setattr(
+        wireless,
+        "stop",
+        lambda: (_ for _ in ()).throw(SimulationSshError("wireless stop failed")),
+    )
+    s.disconnect()
+
+    status = s.simulation_status("wireless")
+
+    assert status["running"] is True
+    assert "wireless stop failed" in status["stop_error"]
 
 
 # ---------------------------------------------------------------------------
@@ -1134,7 +1267,8 @@ def test_shutdown_skips_cleanup_during_lan_change(monkeypatch):
     manager.residuals = {"radio0": [0]}
     s._on_connected(manager, manager.get_radios(), "h", "root", "pw")
     s._lan_ip_active = True
-    s.shutdown()
+    with pytest.raises(SessionError, match="cleanup skipped during LAN IP change"):
+        s.shutdown()
     assert manager.cleanup_calls == 0
     assert any("Skipping VIF cleanup" in t for t in log_texts(s))
 

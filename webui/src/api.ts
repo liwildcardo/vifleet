@@ -174,6 +174,7 @@ export interface SimRow {
 export interface SimStatus {
   running: boolean;
   rows: SimRow[];
+  stop_error?: string | null;
 }
 
 /** `GET /api/fs/dirs` listing (local filesystem browser for the capture picker). */

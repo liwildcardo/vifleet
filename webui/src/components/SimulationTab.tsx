@@ -97,6 +97,7 @@ const ROW_STATES: SimState[] = ['running', 'queued', 'success', 'failed', 'stopp
 type SimProgress = {
   running: boolean;
   rows: SimRow[];
+  stopError?: string | null;
   /**
    * True once a progress snapshot for this run was received (SSE push or
    * hydration GET) — including an empty row list. Distinguishes "no progress
@@ -121,6 +122,7 @@ interface SimDeviceRow {
   outcome?: FanoutDeviceResult<FleetSimDeviceResult>;
   /** `running` flag of the latest SSE progress push for this type. */
   running: boolean;
+  stopError?: string | null;
   /** Client rows of the latest SSE progress push for this type. */
   rows: SimRow[];
   /** A progress snapshot exists for this run (rows were pushed/hydrated). */
@@ -237,16 +239,24 @@ function withProgress(
   deviceId: string,
   type: SimClientType,
   running: boolean,
-  rows: SimRow[]
+  rows: SimRow[],
+  stopError?: string | null
 ): SimProgressMap {
   const current = prev[deviceId]?.[type];
   const kind = rows.length > 0 ? kindFromRows(rows) : undefined;
   const lastKind = settledKind(kind) ?? current?.lastKind;
+  const effectiveStopError = stopError === undefined ? current?.stopError : stopError;
   return {
     ...prev,
     [deviceId]: {
       ...prev[deviceId],
-      [type]: { running, rows, received: true, ...(lastKind ? { lastKind } : {}) },
+      [type]: {
+        running,
+        rows,
+        received: true,
+        ...(lastKind ? { lastKind } : {}),
+        ...(effectiveStopError ? { stopError: effectiveStopError } : {}),
+      },
     },
   };
 }
@@ -261,6 +271,7 @@ function withProgress(
  */
 function simStatusFor(row: SimDeviceRow): SimStatusView {
   if (row.outcome?.state === 'error') return STATUS_VIEWS.error;
+  if (row.stopError) return STATUS_VIEWS.error;
   if (row.rows.length > 0) return STATUS_VIEWS[kindFromRows(row.rows)];
   if (row.running) return STATUS_VIEWS.running;
   if (row.progressKnown) {
@@ -343,7 +354,14 @@ export default function SimulationTab({ onNavigate }: SimulationTabProps): JSX.E
       const key = `${deviceId}\u0001${type}`;
       sseVersionRef.current[key] = (sseVersionRef.current[key] ?? 0) + 1;
       setProgress((prev) =>
-        withProgress(prev, deviceId, type, Boolean(event.running), rows)
+        withProgress(
+          prev,
+          deviceId,
+          type,
+          Boolean(event.running),
+          rows,
+          prev[deviceId]?.[type]?.stopError
+        )
       );
     });
   }, []);
@@ -371,7 +389,14 @@ export default function SimulationTab({ onNavigate }: SimulationTabProps): JSX.E
           if ((sseVersionRef.current[key] ?? 0) !== sseVersion) return; // SSE won
           const rows = Array.isArray(status?.rows) ? status.rows : [];
           setProgress((prev) =>
-            withProgress(prev, deviceId, type, Boolean(status?.running), rows)
+            withProgress(
+              prev,
+              deviceId,
+              type,
+              Boolean(status?.running),
+              rows,
+              status?.stop_error
+            )
           );
         })
         .catch(() => {
@@ -430,6 +455,7 @@ export default function SimulationTab({ onNavigate }: SimulationTabProps): JSX.E
         id: d.id,
         outcome: outcomesForType[d.id],
         running: progress[d.id]?.[clientType]?.running ?? false,
+        stopError: progress[d.id]?.[clientType]?.stopError,
         rows: progress[d.id]?.[clientType]?.rows ?? [],
         progressKnown: Boolean(progress[d.id]?.[clientType]),
         lastKind: progress[d.id]?.[clientType]?.lastKind,
@@ -586,7 +612,7 @@ export default function SimulationTab({ onNavigate }: SimulationTabProps): JSX.E
                 ? { ...item, state: 'stopped' as const, speed_bps: 0 }
                 : item
             );
-            next = withProgress(next, id, type, false, rows);
+            next = withProgress(next, id, type, false, rows, null);
           }
           return changed ? next : prev;
         });
@@ -662,7 +688,11 @@ export default function SimulationTab({ onNavigate }: SimulationTabProps): JSX.E
             state,
             count: row.rows.filter((item) => item.state === state).length,
           })).filter((item) => item.count > 0);
-          const errorText = row.outcome?.state === 'error' ? row.outcome.error : null;
+          const errorText = row.stopError
+            ? t('sim_stop_unconfirmed_ui', { error: row.stopError })
+            : row.outcome?.state === 'error'
+              ? row.outcome.error
+              : null;
           return (
             <span
               className="sim__cell"

@@ -136,7 +136,7 @@ def test_simulation_status_endpoint(monkeypatch, tmp_path):
     fake = use_fake_ssh(monkeypatch)
     give_wired_clients(client, [(0, "10.0.0.2")])
     status = client.get(f"{BASE}/simulation/status").json()["data"]
-    assert status == {"running": False, "rows": []}
+    assert status == {"running": False, "rows": [], "stop_error": None}
     client.post(
         f"{BASE}/simulation/start",
         json={"type": "download", "url": SIM_URL, "rate_limit_mbps": 1, "indices": "all"},

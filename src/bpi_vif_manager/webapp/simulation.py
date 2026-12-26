@@ -138,6 +138,10 @@ class SimulationSession:
         return self._running
 
     @property
+    def client_type(self) -> str:
+        return self._client_type
+
+    @property
     def active(self) -> bool:
         """True while running or while a start/stop operation owns the session."""
         # Activity must remain observable while start/stop holds the state lock
@@ -216,18 +220,17 @@ class SimulationSession:
         *,
         urls: Sequence[str] | None = None,
     ) -> dict[str, Any]:
-        with self._lock:
-            if (
-                self._running
-                or self._activity_depth > 0
-                or (self._thread is not None and self._thread.is_alive())
-            ):
-                raise SimulationBusyError("a simulation is already running")
-            self._activity_depth += 1
         with self._start_cancel_lock:
+            with self._lock:
+                if (
+                    self._running
+                    or self._activity_depth > 0
+                    or (self._thread is not None and self._thread.is_alive())
+                ):
+                    raise SimulationBusyError("a simulation is already running")
+                self._activity_depth += 1
+                self._activity_idle.clear()
             self._start_cancelled = False
-        with self._lock:
-            self._activity_idle.clear()
         try:
             return self._start(targets, url, rate_mbps, urls=urls)
         finally:
@@ -403,6 +406,11 @@ class SimulationSession:
         finally:
             with self._lock:
                 self._activity_depth -= 1
+
+    def cancel_start(self) -> None:
+        """Cancel an admitted start without waiting on its remote operation."""
+        with self._start_cancel_lock:
+            self._start_cancelled = True
 
     def _raise_if_start_cancelled(self) -> None:
         with self._start_cancel_lock:

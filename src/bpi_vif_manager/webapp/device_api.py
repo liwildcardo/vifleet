@@ -411,8 +411,7 @@ def build_device_router(fleet: FleetManager) -> APIRouter:
         device_id: str, client_type: Literal["wired", "wireless"] = "wired"
     ) -> JSONResponse:
         s = fleet.session(device_id)
-        sim = s.simulations.get(client_type)
-        return ok({"running": bool(sim and sim.running), "rows": sim.rows() if sim else []})
+        return ok(s.simulation_status(client_type))
 
     @router.post("/simulation/row/delete")
     @guarded

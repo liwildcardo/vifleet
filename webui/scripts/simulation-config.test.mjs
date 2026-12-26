@@ -70,5 +70,8 @@ assert.match(wiredTab, /buildPresetSimulationConfig\(/);
 assert.match(wirelessTab, /buildPresetSimulationConfig\(/);
 assert.match(fleetContext, /normalizeSimulationConfig\(/);
 assert.match(fleetApi, /urls: string\[\]/);
+assert.match(fleetApi, /cleaned: boolean/);
+assert.match(simulationTab, /status\?\.stop_error/);
+assert.match(simulationTab, /row\.stopError/);
 
 console.log('simulation config: all assertions passed');

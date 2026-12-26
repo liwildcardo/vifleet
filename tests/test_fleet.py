@@ -1837,14 +1837,15 @@ def test_cleanup_for_removal_allows_lan_change_without_residuals(monkeypatch):
     assert s.wired_manager is not None and s.wired_manager.cleanup_calls == 0
 
 
-def test_shutdown_still_skips_cleanup_during_lan_change_without_raising(monkeypatch):
-    """Exit cleanup keeps the shared LAN-IP-in-flight skip behavior (no raise)."""
+def test_shutdown_reports_skipped_cleanup_during_lan_change(monkeypatch):
+    """Exit cleanup reports a LAN-IP-in-flight skip instead of claiming success."""
     s = make_real_session(monkeypatch)
     manager = FakeWirelessManager()
     manager.residuals = {"radio0": [0]}
     s._on_connected(manager, manager.get_radios(), "h", "root", "pw")
     s._lan_ip_active = True
-    s.shutdown()
+    with pytest.raises(SessionError, match="cleanup skipped during LAN IP change"):
+        s.shutdown()
     assert manager.cleanup_calls == 0
     logs = [e for e in s.events.history() if e["type"] == "log"]
     assert any("Skipping VIF cleanup" in e["text"] for e in logs)

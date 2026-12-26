@@ -726,6 +726,10 @@ export const translations: Translations = {
     en: 'Fleet simulation stop failed: {error}',
     zh: '停止全群仿真失败: {error}',
   },
+  sim_stop_unconfirmed_ui: {
+    en: 'Stop not confirmed: {error}. Use Stop to retry.',
+    zh: '未确认停止：{error}。可点击停止重试。',
+  },
   sim_progress_panel: { en: 'Fleet Simulation Progress', zh: '全群仿真进度' },
   sim_progress_meta: {
     en: '{devices} device(s) · {clients} client(s) · {running} running',

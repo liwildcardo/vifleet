@@ -232,6 +232,7 @@ class DeviceSession:
         self._policy_binding_snapshot: dict[int, tuple[str, str]] | None = None
         self._policy_route_lock = threading.Lock()
         self._shutdown_done = False
+        self._cleanup_completed = False
         self._removal_in_progress = False
         self._removal_done = False
         self._ever_connected = False
@@ -283,6 +284,10 @@ class DeviceSession:
     def _simulation_is_active(sim: Any) -> bool:
         return bool(getattr(sim, "active", getattr(sim, "running", False)))
 
+    @staticmethod
+    def _simulation_client_type(sim: Any, fallback: str) -> str:
+        return getattr(sim, "client_type", getattr(sim, "_client_type", fallback))
+
     def _stop_simulation(
         self, client_type: str, *, simulation: SimulationSession | None = None
     ) -> bool:
@@ -322,7 +327,7 @@ class DeviceSession:
         for sim in retired:
             if id(sim) in seen:
                 continue
-            client_type = getattr(sim, "client_type", "wired")
+            client_type = self._simulation_client_type(sim, "wired")
             seen.add(id(sim))
             self._stop_simulation(client_type, simulation=sim)
 
@@ -2235,7 +2240,7 @@ class DeviceSession:
             retired_candidates = [
                 item
                 for item in self._retired_simulations
-                if getattr(item, "client_type", client_type) == client_type
+                if self._simulation_client_type(item, client_type) == client_type
             ]
             active_retired = next(
                 (item for item in retired_candidates if self._simulation_is_active(item)),
@@ -2275,13 +2280,32 @@ class DeviceSession:
             self.log("INFO", "sim_stopped", count=result["stopped"])
         return result
 
+    def simulation_status(self, client_type: str) -> dict:
+        """Expose current and retired runs so a failed stop never looks idle."""
+        current = self.simulations.get(client_type)
+        with self._lock:
+            retired = [
+                item
+                for item in self._retired_simulations
+                if self._simulation_client_type(item, client_type) == client_type
+            ]
+            stop_error = self._simulation_stop_errors.get(client_type)
+        active_retired = next((item for item in retired if self._simulation_is_active(item)), None)
+        sim = active_retired or current or (retired[0] if retired else None)
+        running = bool(sim and self._simulation_is_active(sim))
+        return {
+            "running": running,
+            "rows": sim.rows() if sim is not None else [],
+            "stop_error": stop_error,
+        }
+
     def _clear_retired_simulation_for_start(self, client_type: str) -> None:
         """Require a failed old run to be confirmed stopped before replacement."""
         with self._lock:
             retired = [
                 item
                 for item in self._retired_simulations
-                if getattr(item, "client_type", client_type) == client_type
+                if self._simulation_client_type(item, client_type) == client_type
             ]
         for sim in retired:
             if not self._stop_simulation(client_type, simulation=sim):
@@ -2757,21 +2781,24 @@ class DeviceSession:
                 reservation.cancelled.set()
         if reservation is not None and not reservation.finished.wait(timeout=5.0):
             error = SessionError(self.tr("cleanup_failed", error="capture startup did not finish"))
-            if for_removal:
-                raise error
-            self.log("WARN", "cleanup_failed", error=error)
+            raise error
 
     def _cancel_and_wait_simulation_starts(self) -> None:
         with self._lock:
             reservations = list(self._simulation_start_reservations)
+            simulations = list(self.simulations.values()) + list(self._retired_simulations)
         for reservation in reservations:
             reservation.cancelled.set()
+        for sim in simulations:
+            cancel_start = getattr(sim, "cancel_start", None)
+            if callable(cancel_start):
+                cancel_start()
         for reservation in reservations:
             reservation.finished.wait()
 
     def shutdown(self) -> None:
         with self._lock:
-            if self._shutdown_done:
+            if self._cleanup_completed:
                 return
             self._shutdown_done = True
         self._cancel_and_wait_simulation_starts()
@@ -2783,6 +2810,8 @@ class DeviceSession:
             pass
         self._stop_and_wait_capture_start(for_removal=False)
         self._cleanup(for_removal=False)
+        with self._lock:
+            self._cleanup_completed = True
 
     def cleanup_for_removal(self) -> None:
         """Clean the device before its fleet inventory record is deleted.
@@ -2822,10 +2851,15 @@ class DeviceSession:
         ``cleanup_all`` are not idempotent no-ops on the device.
 
         ``for_removal=False`` is exit cleanup: failures are swallowed and a
-        skipped cleanup only logs a warning. ``for_removal=True`` raises
-        :class:`SessionError` (``not_connected`` / ``cleanup_failed`` /
-        ``cleanup_skipped_lan_change``) so removal keeps the inventory record.
+        skipped cleanup is now reported as a failure. ``for_removal=True`` raises
+        :class:`SessionError` so removal keeps the inventory record.
         """
+        cleanup_errors: list[str] = []
+
+        def record_cleanup_error(error: object) -> None:
+            cleanup_errors.append(str(error))
+            self.log("WARN", "cleanup_failed", error=error)
+
         # Snapshot the live objects before any blocking cleanup call: a
         # concurrent disconnect() (e.g. during removal or exit) must not make
         # a later decision see manager/wired_manager/vif_indices as None and
@@ -2868,7 +2902,7 @@ class DeviceSession:
             error = SessionError(self.tr("cleanup_failed", error="capture cleanup timed out"))
             if for_removal:
                 raise error
-            self.log("WARN", "cleanup_failed", error=error)
+            record_cleanup_error(error)
         self._stop_all_simulations()
         if for_removal and manager is None:
             raise SessionError(self.tr("not_connected"))
@@ -2877,15 +2911,17 @@ class DeviceSession:
         try:
             wired_residuals = bool(wired_manager and wired_manager.discover_existing())
             marker_present = bool(wired_manager and wired_manager.has_wan_marker())
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
             wired_residuals = False
             marker_present = False
+            if wired_manager is not None:
+                record_cleanup_error(f"wired cleanup could not be confirmed: {exc}")
         wireless_residuals = bool(manager and vif_indices)
         if wireless_cleanup is not None and not wireless_residuals and not lan_change_in_flight:
             try:
                 wireless_residuals = bool(wireless_cleanup.discover_existing_vifs())
             except Exception as exc:
-                self.log("WARN", "cleanup_failed", error=exc)
+                record_cleanup_error(f"wireless cleanup could not be confirmed: {exc}")
         needs_cleanup = wireless_residuals or wired_residuals or marker_present
         if needs_cleanup and not lan_change_in_flight:
             self.log("INFO", "cleanup_vifs")
@@ -2904,7 +2940,7 @@ class DeviceSession:
                 except Exception as e:  # noqa: BLE001 - exit swallows, removal reports
                     if for_removal:
                         raise SessionError(self.tr("cleanup_failed", error=e)) from e
-                    self.log("WARN", "cleanup_failed", error=e)
+                    record_cleanup_error(e)
             if wired_manager is not None:
                 try:
                     wired_manager.cleanup_all()
@@ -2920,6 +2956,7 @@ class DeviceSession:
                 except Exception as e:  # noqa: BLE001 - exit swallows, removal reports
                     if for_removal:
                         raise SessionError(self.tr("cleanup_failed", error=e)) from e
+                    record_cleanup_error(e)
         elif needs_cleanup:
             # A LAN change is still settling: the old manager may be unreachable
             # and cleanup could hit the wrong address. Exit only warns; removal
@@ -2927,17 +2964,22 @@ class DeviceSession:
             self.log("WARN", "cleanup_skipped_lan_change")
             if for_removal:
                 raise SessionError(self.tr("cleanup_skipped_lan_change"))
+            record_cleanup_error("device cleanup skipped during LAN IP change")
 
         with self._lock:
             simulation_errors = dict(self._simulation_stop_errors)
-        if simulation_errors:
-            detail = "; ".join(
+        if simulation_errors or cleanup_errors:
+            details = [
                 f"{client_type}: {message}"
                 for client_type, message in sorted(simulation_errors.items())
+            ] + cleanup_errors
+            detail = "; ".join(details)
+            code = (
+                "sim_stop_unconfirmed"
+                if simulation_errors and not cleanup_errors
+                else "cleanup_failed"
             )
-            raise SessionError(
-                self.tr("sim_stop_unconfirmed", error=detail), code="sim_stop_unconfirmed"
-            )
+            raise SessionError(self.tr("cleanup_failed", error=detail), code=code)
 
 
 def _dc(obj: Any) -> dict:
