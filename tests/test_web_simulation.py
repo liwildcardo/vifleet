@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import shlex
 import subprocess
+import threading
 import time
 from pathlib import Path
 
@@ -18,6 +19,7 @@ from bpi_vif_manager.webapp.simulation import (
     MAX_CONCURRENT,
     SimulationBusyError,
     SimulationSession,
+    SimulationSshError,
     SimulationToolError,
 )
 
@@ -39,6 +41,7 @@ class FakeSsh:
         self.poll_output = ""
         self.poll_script: list[str] = []
         self.fail_launch = False
+        self.fail_stop = False
 
     def __call__(
         self,
@@ -61,6 +64,8 @@ class FakeSsh:
             return cp(0, out)
         if self.fail_launch and "--interface" in executed:
             raise RuntimeError("ssh down")
+        if self.fail_stop and executed.startswith("rm -f"):
+            raise RuntimeError("stop ssh down")
         return cp(0)
 
 
@@ -85,6 +90,18 @@ def fake(monkeypatch):
 def poll_output(rx: dict[str, int], codes: dict[int, int]) -> str:
     rx_text = "".join(f"  {i}: {b} 0 0 0 0 0 0 0 5 0\n" for i, b in rx.items())
     status = "".join(f"{i}:{c}\n" for i, c in codes.items())
+    return f"{rx_text}{POLL_SEP}\n{status}"
+
+
+def continuous_poll_output(
+    rx: dict[str, int],
+    summaries: dict[int, tuple[str, int, int, int, int, int]],
+) -> str:
+    rx_text = "".join(f"  {i}: {b} 0 0 0 0 0 0 0 5 0\n" for i, b in rx.items())
+    status = "".join(
+        f"{run_id}:{index}:{cycles}:{successes}:{failures}:{last_code}:{url_index}\n"
+        for index, (run_id, cycles, successes, failures, last_code, url_index) in summaries.items()
+    )
     return f"{rx_text}{POLL_SEP}\n{status}"
 
 
@@ -167,7 +184,7 @@ def test_stop_marks_stopped_and_kills_pids(fake):
     result = sim.stop()
     assert result["stopped"] == 2
     assert all(r["state"] == "stopped" for r in sim.rows())
-    assert any(c.startswith("while read") for c in fake.calls)  # kill-by-pid ran
+    assert any("kill" in c and "/tmp/bpi-sim-pids" in c for c in fake.calls)
     assert sim.running is False
     assert events.progress()[-1]["running"] is False
 
@@ -670,3 +687,139 @@ def test_report_sink_failure_keeps_start_result_and_sse(fake):
     assert any(key == "report_store_failed" for _, key, _ in logs)
     sim.stop()
     assert events.progress()[-1]["rows"][0]["state"] == "stopped"
+
+
+def test_continuous_cycles_keep_rows_and_session_running_until_stop(fake):
+    sim, events = make_session(fake)
+    urls = ["https://a.test/files/a.bin", "https://b.test/files/b.bin"]
+    sim.start(
+        [DownloadTarget(1, "wcl1", "10.0.0.2"), DownloadTarget(2, "wcl2", "10.0.0.3")],
+        "",
+        1.0,
+        urls=urls,
+    )
+    fake.poll_output = continuous_poll_output(
+        {"wcl1": 10, "wcl2": 20},
+        {1: (sim._run_id, 1, 1, 0, 0, 1), 2: (sim._run_id, 1, 0, 1, 22, 2)},
+    )
+
+    sim._tick(now=100.0)
+
+    rows = {row["index"]: row for row in sim.rows()}
+    assert sim.running is True
+    assert rows[1]["state"] == rows[2]["state"] == "running"
+    assert rows[1]["completed_downloads"] == 1 and rows[1]["failed_downloads"] == 0
+    assert rows[2]["completed_downloads"] == 0 and rows[2]["failed_downloads"] == 1
+    assert rows[1]["current_file"] == "a.bin"
+    assert rows[2]["current_file"] == "b.bin"
+    assert rows[2]["last_exit_code"] == 22
+    assert events.progress()[-1]["running"] is True
+    launch_count = sum("--interface" in call for call in fake.calls)
+
+    fake.poll_output = continuous_poll_output(
+        {"wcl1": 30, "wcl2": 40},
+        {1: (sim._run_id, 2, 2, 0, 0, 2), 2: (sim._run_id, 2, 0, 2, 22, 1)},
+    )
+    sim._tick(now=102.0)
+    assert sim.running is True
+    assert sum("--interface" in call for call in fake.calls) == launch_count
+
+    sim.stop()
+    assert all(row["state"] == "stopped" for row in sim.rows())
+    assert sim.running is False
+
+
+def test_continuous_capacity_rejects_over_limit_without_launch(fake, monkeypatch):
+    monkeypatch.setattr(simulation_module, "MAX_CONCURRENT", 1)
+    sim, _ = make_session(fake)
+
+    with pytest.raises(simulation_module.SimulationCapacityError) as raised:
+        sim.start(
+            [DownloadTarget(1, "wcl1", "10.0.0.2"), DownloadTarget(2, "wcl2", "10.0.0.3")],
+            "",
+            1.0,
+            urls=["https://a.test/file"],
+        )
+
+    assert raised.value.limit == 1
+    assert raised.value.eligible == 2
+    assert sim.running is False
+    assert not any("--interface" in call for call in fake.calls)
+
+
+def test_stop_failure_keeps_simulation_running_until_remote_stop_succeeds(fake):
+    sim, _ = make_session(fake)
+    sim.start(
+        [DownloadTarget(1, "wcl1", "10.0.0.2")],
+        "",
+        1.0,
+        urls=["https://a.test/file"],
+    )
+    fake.fail_stop = True
+
+    with pytest.raises(SimulationSshError):
+        sim.stop()
+
+    assert sim.running is True
+    assert sim.rows()[0]["state"] == "running"
+    fake.fail_stop = False
+    assert sim.stop() == {"stopped": 1}
+
+
+class BlockingFakeSsh(FakeSsh):
+    def __init__(self) -> None:
+        super().__init__()
+        self.start_entered = threading.Event()
+        self.start_release = threading.Event()
+        self.stop_entered = threading.Event()
+        self.stop_release = threading.Event()
+
+    def __call__(self, *args, **kwargs):
+        executed = kwargs.get("script") if kwargs.get("script") is not None else args[2]
+        if executed.startswith("command -v"):
+            self.start_entered.set()
+            self.start_release.wait(timeout=2)
+        if executed.startswith("rm -f"):
+            self.stop_entered.set()
+            self.stop_release.wait(timeout=2)
+        return super().__call__(*args, **kwargs)
+
+
+def test_active_includes_start_and_stop_operations():
+    fake = BlockingFakeSsh()
+    original = simulation_module.ssh_exec
+    simulation_module.ssh_exec = fake
+    sim, _ = make_session(fake)
+    errors: list[BaseException] = []
+
+    def start() -> None:
+        try:
+            sim.start(
+                [DownloadTarget(1, "wcl1", "10.0.0.2")],
+                "",
+                1.0,
+                urls=["https://a.test/file"],
+            )
+        except BaseException as error:
+            errors.append(error)
+
+    try:
+        starter = threading.Thread(target=start)
+        starter.start()
+        assert fake.start_entered.wait(timeout=1)
+        assert sim.active is True and sim.running is False
+        fake.start_release.set()
+        starter.join(timeout=2)
+        assert not errors and sim.active is True and sim.running is True
+
+        stopper = threading.Thread(target=sim.stop)
+        stopper.start()
+        assert fake.stop_entered.wait(timeout=1)
+        assert sim.active is True and sim.running is True
+        fake.stop_release.set()
+        stopper.join(timeout=2)
+        assert sim.active is False and sim.running is False
+    finally:
+        fake.start_release.set()
+        fake.stop_release.set()
+        simulation_module.ssh_exec = original

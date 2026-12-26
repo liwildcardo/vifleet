@@ -16,14 +16,18 @@ import threading
 import time
 from collections.abc import Callable, Sequence
 from typing import Any
+from urllib.parse import unquote, urlsplit
 from uuid import uuid4
 
 from bpi_vif_manager.simulation import (
     POLL_SEP,
     DownloadTarget,
+    build_continuous_start_command,
     build_poll_command,
     build_start_command,
     build_stop_command,
+    normalize_download_urls,
+    parse_cycle_summaries,
     parse_rx_bytes,
     parse_statuses,
     rate_limit_arg,
@@ -59,6 +63,19 @@ class SimulationSshError(Exception):
     """SSH transport itself failed (ssh exits 255) — not a missing tool."""
 
 
+class SimulationCapacityError(Exception):
+    """A continuous start would exceed the per-client-type concurrency limit."""
+
+    def __init__(self, limit: int, eligible: int, running: int) -> None:
+        self.limit = limit
+        self.eligible = eligible
+        self.running = running
+        super().__init__(
+            f"continuous simulation limit is {limit} eligible clients per client type; "
+            f"requested {eligible}, already running {running}"
+        )
+
+
 class SimulationSession:
     def __init__(
         self,
@@ -89,6 +106,8 @@ class SimulationSession:
         self._rows: dict[int, dict[str, Any]] = {}
         self._queue: list[DownloadTarget] = []
         self._url = ""
+        self._urls: tuple[str, ...] = ()
+        self._continuous = False
         self._rate_arg = ""
         self._prev_raw: dict[int, int] = {}
         self._baseline: dict[int, int] = {}
@@ -103,10 +122,18 @@ class SimulationSession:
         self._attempts: dict[int, dict[str, Any]] = {}
         self._rate_mbps: float | None = None
         self._target_host = ""
+        self._activity_depth = 0
 
     @property
     def running(self) -> bool:
         return self._running
+
+    @property
+    def active(self) -> bool:
+        """True while running or while a start/stop operation owns the session."""
+        # Activity must remain observable while start/stop holds the state lock
+        # during remote I/O. Both values are atomic scalar snapshots in CPython.
+        return self._running or self._activity_depth > 0
 
     def rows(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -172,7 +199,41 @@ class SimulationSession:
             logger.warning("could not persist simulation history: %s", error)
             self._emit("WARN", "report_store_failed", error=error)
 
-    def start(self, targets: list[DownloadTarget], url: str, rate_mbps: float) -> dict[str, Any]:
+    def start(
+        self,
+        targets: list[DownloadTarget],
+        url: str | Sequence[str],
+        rate_mbps: float,
+        *,
+        urls: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            if self._running or self._activity_depth > 0:
+                raise SimulationBusyError("a simulation is already running")
+            self._activity_depth += 1
+        try:
+            return self._start(targets, url, rate_mbps, urls=urls)
+        finally:
+            with self._lock:
+                self._activity_depth -= 1
+
+    def _start(
+        self,
+        targets: list[DownloadTarget],
+        url: str | Sequence[str],
+        rate_mbps: float,
+        *,
+        urls: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        if urls is not None:
+            download_urls = normalize_download_urls(urls)
+            continuous = True
+        elif isinstance(url, str):
+            download_urls = ()
+            continuous = False
+        else:
+            download_urls = normalize_download_urls(url)
+            continuous = True
         with self._lock:
             if self._running:
                 raise SimulationBusyError("a simulation is already running")
@@ -181,15 +242,21 @@ class SimulationSession:
             if not queue:
                 self._rows = {}
                 self._attempts = {}
+                self._urls = download_urls
+                self._continuous = continuous
                 self._publish()
                 return {"started": 0, "queued": 0, "skipped": skipped}
+            if continuous and len(queue) > MAX_CONCURRENT:
+                raise SimulationCapacityError(MAX_CONCURRENT, len(queue), 0)
             probe = ssh_exec(self.host, self.username, "command -v curl", timeout=10)
             if probe.returncode == 255:
                 # ssh's own failure code: transport/auth, nothing ran remotely.
                 raise SimulationSshError(probe.stderr.strip() or "ssh unreachable")
             if probe.returncode != 0:
                 raise SimulationToolError("curl not found on device")
-            self._url = url
+            self._url = url if isinstance(url, str) else ""
+            self._urls = download_urls
+            self._continuous = continuous
             self._rate_arg = rate_limit_arg(rate_mbps)
             queued_at = float(self._wall_clock())
             try:
@@ -199,10 +266,16 @@ class SimulationSession:
             except (TypeError, ValueError):
                 rate_value = None
             self._rate_mbps = rate_value
-            self._target_host = normalize_target_host(url)
+            if continuous:
+                hosts = {urlsplit(item).hostname or "" for item in download_urls}
+                hosts.discard("")
+                self._target_host = next(iter(hosts)) if len(hosts) == 1 else ""
+            else:
+                self._target_host = normalize_target_host(url)
             self._run_id = uuid4().hex
-            self._rows = {
-                t.index: {
+            self._rows = {}
+            for t in queue:
+                row: dict[str, Any] = {
                     "index": t.index,
                     "iface": t.iface,
                     "mac": t.mac,
@@ -211,8 +284,14 @@ class SimulationSession:
                     "bytes": 0,
                     "speed_bps": 0,
                 }
-                for t in queue
-            }
+                if continuous:
+                    row.update(
+                        completed_downloads=0,
+                        failed_downloads=0,
+                        current_file="",
+                        last_exit_code=None,
+                    )
+                self._rows[t.index] = row
             self._attempts = {}
             for target in queue:
                 mount_id = None
@@ -281,10 +360,33 @@ class SimulationSession:
         with self._lock:
             if not self._running:
                 return {"stopped": 0}
+            self._activity_depth += 1
+        try:
+            return self._stop()
+        finally:
+            with self._lock:
+                self._activity_depth -= 1
+
+    def _stop(self) -> dict[str, Any]:
+        with self._lock:
+            if not self._running:
+                return {"stopped": 0}
             try:
-                ssh_exec(self.host, self.username, build_stop_command(self._pid_path), timeout=10)
-            except Exception:  # noqa: BLE001 - marking stopped matters more than kill errors
-                pass
+                result = ssh_exec(
+                    self.host,
+                    self.username,
+                    build_stop_command(self._pid_path),
+                    timeout=10,
+                )
+                exit_code = getattr(result, "returncode", 0)
+                if exit_code not in (None, 0):
+                    raise SimulationSshError(
+                        f"download stop was not confirmed (exit {exit_code})"
+                    )
+            except SimulationSshError:
+                raise
+            except Exception as error:
+                raise SimulationSshError(f"download stop was not confirmed: {error}") from error
             stopped = 0
             stopped_at = float(self._wall_clock())
             for row in self._rows.values():
@@ -322,9 +424,20 @@ class SimulationSession:
     def _launch(self, chunk: list[DownloadTarget], reset: bool) -> None:
         if not chunk:
             return
-        cmd = build_start_command(
-            chunk, self._url, self._rate_arg, self._status_path, self._pid_path, reset=reset
-        )
+        if self._continuous:
+            cmd = build_continuous_start_command(
+                chunk,
+                self._urls,
+                self._rate_arg,
+                self._status_path,
+                self._pid_path,
+                reset=reset,
+                run_id=self._run_id,
+            )
+        else:
+            cmd = build_start_command(
+                chunk, self._url, self._rate_arg, self._status_path, self._pid_path, reset=reset
+            )
         result = ssh_exec(self.host, self.username, "sh -s", timeout=15, script=cmd + "\n")
         exit_code = getattr(result, "returncode", 0)
         if exit_code not in (None, 0):
@@ -383,6 +496,11 @@ class SimulationSession:
             rx_text, _, status_text = out.partition(POLL_SEP)
             rx = parse_rx_bytes(rx_text, ifaces)
             codes = parse_statuses(status_text)
+            summaries = (
+                parse_cycle_summaries(status_text, run_id=self._run_id)
+                if self._continuous
+                else {}
+            )
             elapsed = max(now - (self._prev_t if self._prev_t is not None else now), 1e-6)
             for row in self._rows.values():
                 if row["state"] != "running":
@@ -408,7 +526,26 @@ class SimulationSession:
                 elif row["index"] not in self._stalled and now - progress[0] > _STALL_WARN_S:
                     self._stalled.add(row["index"])
                     self._emit("WARN", "sim_stall", index=row["index"])
-                if row["index"] in codes:
+                if self._continuous:
+                    summary = summaries.get(row["index"])
+                    if summary is not None:
+                        row["completed_downloads"] = summary.successes
+                        row["failed_downloads"] = summary.failures
+                        row["last_exit_code"] = (
+                            summary.last_exit_code if summary.last_exit_code >= 0 else None
+                        )
+                        if 1 <= summary.current_url_index <= len(self._urls):
+                            row["current_file"] = _download_filename(
+                                self._urls[summary.current_url_index - 1]
+                            )
+                    self._update_attempt(
+                        row["index"],
+                        observed_at=observed_at,
+                        status="running",
+                        exit_code=row["last_exit_code"],
+                        rx_bytes_delta=int(row["bytes"]),
+                    )
+                elif row["index"] in codes:
                     exit_code = int(codes[row["index"]])
                     row["state"] = "success" if exit_code == 0 else "failed"
                     self._update_attempt(
@@ -427,7 +564,7 @@ class SimulationSession:
                         rx_bytes_delta=int(row["bytes"]),
                     )
             free = MAX_CONCURRENT - sum(1 for r in self._rows.values() if r["state"] == "running")
-            if self._queue and free > 0:
+            if not self._continuous and self._queue and free > 0:
                 chunk = self._take_next(free, observed_at=observed_at)
                 try:
                     self._launch(chunk, reset=False)
@@ -453,7 +590,11 @@ class SimulationSession:
                         )
                 self._persist_attempts([t.index for t in chunk])
             self._prev_t = now
-            if self._rows and all(r["state"] in _TERMINAL for r in self._rows.values()):
+            if (
+                not self._continuous
+                and self._rows
+                and all(r["state"] in _TERMINAL for r in self._rows.values())
+            ):
                 self._running = False
                 self._wake.set()
                 ok = sum(1 for r in self._rows.values() if r["state"] == "success")
@@ -483,3 +624,9 @@ class SimulationSession:
                 "rows": self.rows(),
             }
         )
+
+
+def _download_filename(url: str) -> str:
+    parsed = urlsplit(url)
+    filename = unquote(parsed.path).rsplit("/", 1)[-1]
+    return filename or parsed.hostname or "download"

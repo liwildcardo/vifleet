@@ -179,7 +179,7 @@ def test_stop_endpoint(monkeypatch, tmp_path):
     )
     body = client.post(f"{BASE}/simulation/stop").json()
     assert body["ok"] and body["data"]["stopped"] == 2
-    assert any(c.startswith("while read") for c in fake.calls)
+    assert any("kill" in c and "/tmp/bpi-sim-wired-pids" in c for c in fake.calls)
 
 
 def test_internal_error_returns_envelope(monkeypatch, tmp_path):
