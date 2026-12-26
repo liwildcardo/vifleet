@@ -605,7 +605,7 @@ def test_shutdown_endpoint_stops_sampler(api):
     try:
         assert _wait_for(api.sampler.is_alive, timeout=2.0)
         body = api.client.post("/api/shutdown").json()
-        assert body == {"ok": True, "data": {"stopping": True}}
+        assert body == {"ok": True, "data": {"stopping": False, "cleaned": True}}
         assert _wait_for(lambda: not api.sampler.is_alive(), timeout=3.0)
         assert _wait_for(
             lambda: api.client.get("/api/ping").json()["data"]["stopping"] is True
