@@ -232,7 +232,9 @@ def _install_fast_scan_clock(monkeypatch):
     monkeypatch.setattr("bpi_vif_manager.wireless_manager.monotonic", lambda: now[0])
     monkeypatch.setattr("bpi_vif_manager.wireless_manager.sleep", sleep, raising=False)
     monkeypatch.setattr("bpi_vif_manager.wireless_manager._SCAN_RETRY_WINDOW_S", 1.0, raising=False)
-    monkeypatch.setattr("bpi_vif_manager.wireless_manager._SCAN_RETRY_INTERVAL_S", 0.25, raising=False)
+    monkeypatch.setattr(
+        "bpi_vif_manager.wireless_manager._SCAN_RETRY_INTERVAL_S", 0.25, raising=False
+    )
 
 
 def test_scan_retries_transient_empty_results(monkeypatch):
@@ -450,25 +452,31 @@ def test_create_vif_reports_failure_when_reload_actually_fails(monkeypatch):
     client.call.assert_not_called()
 
 
-def _create_confirmation_client(*, runtime_present: bool, config_present: bool = True) -> MagicMock:
+def _create_confirmation_client(
+    *,
+    runtime_present: bool,
+    config_present: bool = True,
+    config_overrides: dict | None = None,
+) -> MagicMock:
     client = MagicMock()
     client.host = "192.168.199.1"
 
     def uci_get(config, *_args):
         if config == "wireless" and config_present:
-            return {
-                "values": {
-                    "vif_7": {
-                        ".name": "vif_7",
-                        ".type": "wifi-iface",
-                        "device": "radio1",
-                        "ssid": "MixMesh",
-                        "bssid": "8C:86:DD:48:93:FA",
-                        "macaddr": "02:00:00:00:00:07",
-                        "disabled": "0",
-                    }
-                }
+            entry = {
+                ".name": "vif_7",
+                ".type": "wifi-iface",
+                "device": "radio1",
+                "mode": "sta",
+                "network": "vif7_net",
+                "ssid": "MixMesh",
+                "bssid": "8C:86:DD:48:93:FA",
+                "encryption": "sae-mixed",
+                "macaddr": "02:00:00:00:00:07",
+                "disabled": "0",
             }
+            entry.update(config_overrides or {})
+            return {"values": {"vif_7": entry}}
         if config_present:
             return {"values": {}}
         raise RuntimeError("uci unavailable")
@@ -502,6 +510,8 @@ def _confirmation_config() -> VifConfig:
 
 def test_create_vif_accepts_confirmed_config_when_reload_times_out(monkeypatch, caplog):
     def ssh(host, username, cmd, timeout=0):
+        if cmd.startswith("cat /sys/class/net/"):
+            return CompletedProcess([], 0, stdout="02:00:00:00:00:07\n", stderr="")
         raise TimeoutExpired(cmd, timeout)
 
     monkeypatch.setattr("bpi_vif_manager.wireless_manager.ssh_exec", ssh)
@@ -540,6 +550,128 @@ def test_create_vif_reports_unconfirmed_reload_when_config_cannot_be_read(monkey
 
     with pytest.raises(RuntimeError, match="wireless restart did not complete"):
         wm.create_vif(_confirmation_config())
+
+
+def test_create_vif_does_not_accept_stale_same_index_identity(monkeypatch):
+    def ssh(host, username, cmd, timeout=0):
+        raise TimeoutExpired(cmd, timeout)
+
+    monkeypatch.setattr("bpi_vif_manager.wireless_manager.ssh_exec", ssh)
+    client = _create_confirmation_client(
+        runtime_present=True,
+        config_overrides={"ssid": "SomeoneElse", "macaddr": "02:00:00:00:00:99"},
+    )
+    wm = WirelessManager(client, username="root")
+
+    with pytest.raises(RuntimeError, match="wireless restart did not complete"):
+        wm.create_vif(_confirmation_config())
+
+
+def test_create_vif_requires_matching_netdev_mac_for_runtime_confirmation(monkeypatch, caplog):
+    def ssh(host, username, cmd, timeout=0):
+        if cmd == "wifi reload":
+            raise TimeoutExpired(cmd, timeout)
+        if cmd.startswith("cat /sys/class/net/"):
+            return CompletedProcess([], 0, stdout="02:00:00:00:00:99\n", stderr="")
+        raise AssertionError(f"unexpected ssh command: {cmd}")
+
+    monkeypatch.setattr("bpi_vif_manager.wireless_manager.ssh_exec", ssh)
+    wm = WirelessManager(_create_confirmation_client(runtime_present=True), username="root")
+    caplog.set_level("WARNING")
+
+    wm.create_vif(_confirmation_config())
+
+    assert "continuing with association" in caplog.text
+    assert "UCI and runtime" not in caplog.text
+
+
+def test_compat_profile_error_survives_failed_rollback(monkeypatch):
+    from bpi_vif_manager.sta_compat import StaProfileError
+
+    client = MagicMock()
+    wm = WirelessManager(client, username="root")
+    cfg = _confirmation_config()
+    cfg.compat_frequency = 5220
+    monkeypatch.setattr(
+        wm,
+        "_apply_sta_profile",
+        lambda _cfg: (_ for _ in ()).throw(StaProfileError("20 MHz apply failed")),
+    )
+    monkeypatch.setattr(
+        wm,
+        "delete_vifs",
+        lambda _indices: (_ for _ in ()).throw(RuntimeError("rollback restart failed")),
+    )
+
+    with pytest.raises(StaProfileError) as raised:
+        wm.create_vif(cfg)
+
+    assert "20 MHz apply failed" in str(raised.value)
+    assert "rollback restart failed" in str(raised.value)
+
+
+def test_successful_create_marks_wireless_apply_pending(manager):
+    cfg = VifConfig(
+        index=7,
+        radio_name="radio0",
+        ssid="HomeAP",
+        bssid="AA:BB:CC:DD:EE:01",
+        encryption="sae-mixed",
+        key="password",
+        macaddr="02:00:00:00:00:07",
+    )
+
+    manager.create_vif(cfg)
+
+    assert manager._wireless_apply_pending is True
+
+
+def test_scan_waits_for_pending_netifd_apply_before_scanning(monkeypatch):
+    _install_fast_scan_clock(monkeypatch)
+    calls: list[tuple[str, str]] = []
+    dump_count = [0]
+
+    def call(obj, method, _params=None):
+        calls.append((obj, method))
+        if (obj, method) == ("network.interface", "dump"):
+            dump_count[0] += 1
+            return {
+                "interface": [
+                    {
+                        "interface": "vif7_net",
+                        "device": "phy1-sta7",
+                        "pending": dump_count[0] == 1,
+                    }
+                ]
+            }
+        if (obj, method) == ("iwinfo", "scan"):
+            return {
+                "results": [
+                    {
+                        "ssid": "ReadyAP",
+                        "bssid": "AA:BB:CC:DD:EE:07",
+                        "channel": 1,
+                        "signal": -40,
+                        "encryption": {"enabled": False},
+                    }
+                ]
+            }
+        raise AssertionError(f"unexpected call: {obj}.{method}")
+
+    client = MagicMock()
+    client.call.side_effect = call
+    wm = WirelessManager(client)
+    wm._wireless_apply_pending = True
+
+    aps = wm.scan("radio0")
+
+    assert [ap.ssid for ap in aps] == ["ReadyAP"]
+    assert calls[:3] == [
+        ("network.interface", "dump"),
+        ("network.interface", "dump"),
+        ("iwinfo", "scan"),
+    ]
+    assert wm._wireless_apply_pending is False
 
 
 class TestGetVifStatus:

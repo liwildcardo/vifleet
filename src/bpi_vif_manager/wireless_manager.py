@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
+import shlex
 from collections.abc import Callable
 from subprocess import TimeoutExpired
 from time import monotonic, sleep
@@ -72,6 +73,7 @@ class WirelessManager:
         self._pending_config_change = False
         self._operation_confirmed: dict[int, ClientIdentity] = {}
         self._operation_deleted: set[int] = set()
+        self._wireless_apply_pending = False
 
     @property
     def client(self) -> UbusClient:
@@ -190,6 +192,7 @@ class WirelessManager:
     def scan(self, radio_name: str) -> list[ApInfo]:
         """Scan for APs using the specified radio. Returns list of ApInfo."""
         phy_name = self._get_phy_name(radio_name)
+        self._wait_for_wireless_apply()
         deadline = monotonic() + _SCAN_RETRY_WINDOW_S
         valid_empty = False
         last_error: Exception | None = None
@@ -231,6 +234,35 @@ class WirelessManager:
         if valid_empty:
             return []
         raise RuntimeError("wireless scan returned no usable data") from last_error
+
+    def _wait_for_wireless_apply(self) -> bool:
+        """Wait for netifd's pending flag after wireless/network changes."""
+        if not self._wireless_apply_pending:
+            return True
+        deadline = monotonic() + _SCAN_RETRY_WINDOW_S
+        while True:
+            try:
+                dump = self._client.call("network.interface", "dump", {})
+            except Exception:
+                self._wireless_apply_pending = False
+                return False
+            interfaces = dump.get("interface") if isinstance(dump, dict) else None
+            if not isinstance(interfaces, list):
+                self._wireless_apply_pending = False
+                return False
+            pending = any(
+                isinstance(entry, dict)
+                and _VIF_NET_RE.match(str(entry.get("interface", "")))
+                and bool(entry.get("pending"))
+                for entry in interfaces
+            )
+            if not pending:
+                self._wireless_apply_pending = False
+                return True
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                return False
+            sleep(min(_SCAN_RETRY_INTERVAL_S, remaining))
 
     def _restart_wireless(self) -> bool:
         """Apply wireless config through the device's supported reload path."""
@@ -404,15 +436,20 @@ class WirelessManager:
                 if cfg.compat_frequency is not None:
                     self._apply_sta_profile(cfg)
                     self._sta_profiles[cfg.index] = cfg
-        except StaProfileError:
-            self.delete_vifs([cfg.index for cfg in configs])
+        except StaProfileError as profile_error:
+            try:
+                self.delete_vifs([cfg.index for cfg in configs])
+            except Exception as rollback_error:
+                raise StaProfileError(
+                    f"{profile_error}; rollback failed: {rollback_error}"
+                ) from profile_error
             raise
         self._finish_config_change()
 
     def _confirm_created_vifs(self, configs: list[VifConfig]) -> bool:
         """Confirm provisioning independently of the wireless reload exit status."""
         try:
-            existing = self.discover_existing_vifs()
+            config = self._get_wireless_config()
         except Exception as error:
             _logger.warning(
                 "could not confirm created VIF configuration on %s: %s",
@@ -420,23 +457,25 @@ class WirelessManager:
                 error,
             )
             return False
-        if not all(cfg.index in existing.get(cfg.radio_name, []) for cfg in configs):
+        section_names = {cfg.section_name for cfg in configs}
+        entries = [
+            entry
+            for key, entry in config.items()
+            if isinstance(entry, dict) and str(entry.get(".name", key)) in section_names
+        ]
+        if not all(
+            any(self._vif_config_matches(cfg, entry) for entry in entries)
+            for cfg in configs
+        ):
             return False
 
         try:
             netdevs = self.get_vif_netdevs()
         except Exception:
             netdevs = {}
-        try:
-            statuses = self.get_interface_statuses()
-        except Exception:
-            statuses = {}
         runtime_present = all(
             cfg.index in netdevs
-            or bool(
-                statuses.get(cfg.network_name, {}).get("up")
-                or statuses.get(cfg.network_name, {}).get("ip")
-            )
+            and self._netdev_mac_matches(netdevs[cfg.index], cfg.macaddr)
             for cfg in configs
         )
         if runtime_present:
@@ -452,6 +491,37 @@ class WirelessManager:
                 self._client.host,
             )
         return True
+
+    @staticmethod
+    def _vif_config_matches(config: VifConfig, entry: dict) -> bool:
+        return (
+            entry.get(".type") == "wifi-iface"
+            and str(entry.get("device", "")) == config.radio_name
+            and entry.get("mode") == "sta"
+            and entry.get("network") == config.network_name
+            and str(entry.get("ssid", "")) == config.ssid
+            and str(entry.get("bssid", "")).lower() == config.bssid.lower()
+            and str(entry.get("encryption", "")) == config.encryption
+            and str(entry.get("macaddr", "")).lower() == config.macaddr.lower()
+            and str(entry.get("disabled", "0")).lower() in ("0", "false")
+        )
+
+    def _netdev_mac_matches(self, netdev: str, expected: str) -> bool:
+        if re.fullmatch(r"[A-Za-z0-9_.:-]+", netdev) is None:
+            return False
+        try:
+            result = ssh_exec(
+                self._client.host,
+                self._ssh_username,
+                f"cat /sys/class/net/{shlex.quote(netdev)}/address",
+                timeout=5,
+            )
+        except Exception:
+            return False
+        return (
+            getattr(result, "returncode", 1) == 0
+            and result.stdout.strip().lower() == expected.lower()
+        )
 
     def cleanup_all_vifs(self) -> None:
         """Remove all VIF configs and restart wireless. Used on exit."""
@@ -570,6 +640,7 @@ class WirelessManager:
             ):
                 changed = True
         if changed or force_commit:
+            self._wireless_apply_pending = True
             commit_and_reload(self._client)
             return True
         return False
@@ -771,6 +842,7 @@ class WirelessManager:
         wireless association and the DHCP lease down together, then re-associates
         and runs DHCP again on the way up.
         """
+        self._wireless_apply_pending = True
         try:
             result = ssh_exec(
                 self._client.host,
@@ -835,6 +907,7 @@ class WirelessManager:
         on_wireless_commit: Callable[[], None] | None = None,
         on_restart_unconfirmed: Callable[[], bool] | None = None,
     ) -> bool:
+        self._wireless_apply_pending = True
         self._client.uci_commit("wireless")
         if on_wireless_commit is not None:
             on_wireless_commit()
