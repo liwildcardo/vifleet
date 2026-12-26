@@ -946,6 +946,116 @@ def test_stop_cancels_admitted_start_before_start_body():
         simulation_module.ssh_exec = original
 
 
+def test_start_honors_preexisting_external_cancel_event_without_launching():
+    fake = FakeSsh()
+    original = simulation_module.ssh_exec
+    simulation_module.ssh_exec = fake
+    sim, _ = make_session(fake)
+    cancelled = threading.Event()
+    cancelled.set()
+    try:
+        with pytest.raises(simulation_module.SimulationStartCancelledError):
+            sim.start(
+                [DownloadTarget(1, "wcl1", "10.0.0.2")],
+                "",
+                1.0,
+                urls=["https://a.test/file"],
+                cancel_event=cancelled,
+            )
+        assert not any("--interface" in call for call in fake.calls)
+        assert sim.running is False
+    finally:
+        simulation_module.ssh_exec = original
+
+
+def test_concurrent_starts_do_not_invert_cancel_and_state_locks():
+    fake = BlockingFakeSsh()
+    original = simulation_module.ssh_exec
+    simulation_module.ssh_exec = fake
+    sim, _ = make_session(fake)
+    results = []
+
+    def start():
+        try:
+            results.append(
+                sim.start(
+                    [DownloadTarget(1, "wcl1", "10.0.0.2")],
+                    "",
+                    1.0,
+                    urls=["https://a.test/file"],
+                )
+            )
+        except BaseException as error:
+            results.append(error)
+
+    try:
+        first = threading.Thread(target=start, daemon=True)
+        first.start()
+        assert fake.start_entered.wait(timeout=1)
+        second = threading.Thread(target=start, daemon=True)
+        second.start()
+        time.sleep(0.05)
+        fake.start_release.set()
+        first.join(timeout=1)
+        second.join(timeout=1)
+        assert not first.is_alive()
+        assert not second.is_alive()
+        assert sum("--interface" in call for call in fake.calls) == 1
+        assert any(isinstance(result, SimulationBusyError) for result in results)
+        assert any(isinstance(result, dict) and result["started"] == 1 for result in results)
+    finally:
+        fake.start_release.set()
+        simulation_module.ssh_exec = original
+
+
+def test_stop_cancels_start_request_before_state_admission():
+    fake = FakeSsh()
+    original = simulation_module.ssh_exec
+    simulation_module.ssh_exec = fake
+    sim, _ = make_session(fake)
+    entered = threading.Event()
+    release = threading.Event()
+    errors: list[BaseException] = []
+    stop_results: list[dict] = []
+    original_start_request = sim._start_request
+
+    def gated_start_request(*args, **kwargs):
+        entered.set()
+        release.wait(timeout=2)
+        return original_start_request(*args, **kwargs)
+
+    sim._start_request = gated_start_request
+
+    def start():
+        try:
+            sim.start(
+                [DownloadTarget(1, "wcl1", "10.0.0.2")],
+                "",
+                1.0,
+                urls=["https://a.test/file"],
+            )
+        except BaseException as error:
+            errors.append(error)
+
+    try:
+        starter = threading.Thread(target=start)
+        starter.start()
+        assert entered.wait(timeout=1)
+        stopper = threading.Thread(target=lambda: stop_results.append(sim.stop()))
+        stopper.start()
+        time.sleep(0.05)
+        release.set()
+        starter.join(timeout=2)
+        stopper.join(timeout=2)
+        assert stop_results == [{"stopped": 0}]
+        assert errors
+        assert not any("--interface" in call for call in fake.calls)
+        assert sim.running is False
+    finally:
+        release.set()
+        simulation_module.ssh_exec = original
+
+
 def test_stop_joins_old_poll_thread_before_replacement_start():
     fake = FakeSsh()
     original = simulation_module.ssh_exec

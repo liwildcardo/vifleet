@@ -2190,7 +2190,13 @@ class DeviceSession:
                     raise closed_error
                 if reservation.cancelled.is_set():
                     raise SessionError(self.tr("server_stopping"), code="server_stopping")
-            result = sim.start(targets, url, rate_limit_mbps, urls=normalized_urls)
+            result = sim.start(
+                targets,
+                url,
+                rate_limit_mbps,
+                urls=normalized_urls,
+                cancel_event=reservation.cancelled,
+            )
         except SimulationBusyError as e:
             self.log("WARN", "sim_busy")
             raise SessionError(self.tr("sim_busy"), code="sim_busy") from e

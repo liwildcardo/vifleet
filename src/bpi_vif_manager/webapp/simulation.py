@@ -80,6 +80,12 @@ class SimulationStartCancelledError(Exception):
     """A pending start was cancelled before it could leave a device-side worker."""
 
 
+class _StartRequest:
+    def __init__(self) -> None:
+        self.cancelled = threading.Event()
+        self.finished = threading.Event()
+
+
 class SimulationSession:
     def __init__(
         self,
@@ -107,7 +113,10 @@ class SimulationSession:
         self._report_sink = report_sink
         self._resolve_mount = resolve_mount
         self._lock = threading.RLock()
-        self._start_cancel_lock = threading.Lock()
+        self._request_lock = threading.Lock()
+        self._pending_start_requests: set[_StartRequest] = set()
+        self._active_start_request: _StartRequest | None = None
+        self._external_cancel_event: threading.Event | None = None
         self._rows: dict[int, dict[str, Any]] = {}
         self._queue: list[DownloadTarget] = []
         self._url = ""
@@ -146,7 +155,9 @@ class SimulationSession:
         """True while running or while a start/stop operation owns the session."""
         # Activity must remain observable while start/stop holds the state lock
         # during remote I/O. Both values are atomic scalar snapshots in CPython.
-        return self._running or self._activity_depth > 0
+        with self._request_lock:
+            pending = bool(self._pending_start_requests)
+        return self._running or self._activity_depth > 0 or pending
 
     def rows(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -219,22 +230,48 @@ class SimulationSession:
         rate_mbps: float,
         *,
         urls: Sequence[str] | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> dict[str, Any]:
-        with self._start_cancel_lock:
-            with self._lock:
-                if (
-                    self._running
-                    or self._activity_depth > 0
-                    or (self._thread is not None and self._thread.is_alive())
-                ):
-                    raise SimulationBusyError("a simulation is already running")
-                self._activity_depth += 1
-                self._activity_idle.clear()
+        request = _StartRequest()
+        with self._request_lock:
+            self._pending_start_requests.add(request)
+        try:
+            return self._start_request(
+                request, targets, url, rate_mbps, urls=urls, cancel_event=cancel_event
+            )
+        finally:
+            with self._request_lock:
+                self._pending_start_requests.discard(request)
+            request.finished.set()
+
+    def _start_request(
+        self,
+        request: _StartRequest,
+        targets: list[DownloadTarget],
+        url: str | Sequence[str],
+        rate_mbps: float,
+        *,
+        urls: Sequence[str] | None,
+        cancel_event: threading.Event | None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            if (
+                self._running
+                or self._activity_depth > 0
+                or (self._thread is not None and self._thread.is_alive())
+            ):
+                raise SimulationBusyError("a simulation is already running")
+            self._activity_depth += 1
+            self._activity_idle.clear()
+            self._active_start_request = request
+            self._external_cancel_event = cancel_event
             self._start_cancelled = False
         try:
             return self._start(targets, url, rate_mbps, urls=urls)
         finally:
             with self._lock:
+                self._active_start_request = None
+                self._external_cancel_event = None
                 self._activity_depth -= 1
                 if self._activity_depth == 0:
                     self._activity_idle.set()
@@ -389,8 +426,13 @@ class SimulationSession:
             return {"started": len(first), "queued": len(self._queue), "skipped": skipped}
 
     def stop(self) -> dict[str, Any]:
-        with self._start_cancel_lock:
-            self._start_cancelled = True
+        self._start_cancelled = True
+        with self._request_lock:
+            pending = list(self._pending_start_requests)
+        for request in pending:
+            request.cancelled.set()
+        for request in pending:
+            request.finished.wait()
         while True:
             with self._lock:
                 active = self._activity_depth > 0
@@ -409,17 +451,24 @@ class SimulationSession:
 
     def cancel_start(self) -> None:
         """Cancel an admitted start without waiting on its remote operation."""
-        with self._start_cancel_lock:
-            self._start_cancelled = True
+        self._start_cancelled = True
+        with self._request_lock:
+            pending = list(self._pending_start_requests)
+        for request in pending:
+            request.cancelled.set()
 
     def _raise_if_start_cancelled(self) -> None:
-        with self._start_cancel_lock:
-            if self._start_cancelled:
-                raise SimulationStartCancelledError("download start cancelled")
+        if self._is_start_cancelled():
+            raise SimulationStartCancelledError("download start cancelled")
 
     def _is_start_cancelled(self) -> bool:
-        with self._start_cancel_lock:
-            return self._start_cancelled
+        if self._start_cancelled:
+            return True
+        request = self._active_start_request
+        if request is not None and request.cancelled.is_set():
+            return True
+        event = self._external_cancel_event
+        return bool(event is not None and event.is_set())
 
     def _stop(self) -> dict[str, Any]:
         with self._lock:
