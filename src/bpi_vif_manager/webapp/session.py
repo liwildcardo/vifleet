@@ -208,7 +208,7 @@ class DeviceSession:
         self.captures: dict[str, ops.CaptureRun] = {}
         self._capture_start_reservation: _CaptureStartReservation | None = None
         self.simulations: dict[str, SimulationSession] = {}
-        self._retired_simulations: set[SimulationSession] = set()
+        self._retired_simulations: list[SimulationSession] = []
         self._vif_statuses: list[dict] = []
         self._wired_statuses: list[dict] = []
         self._report_store: MonitorStore | None = None
@@ -1284,7 +1284,7 @@ class DeviceSession:
             self._report_generation += 1
             self._report_mounts.clear()
             simulations = self.simulations
-            self._retired_simulations.update(simulations.values())
+            self._retired_simulations.extend(simulations.values())
             self.simulations = {}
             poller = self._poller
             wired_poller = self._wired_poller
@@ -1311,7 +1311,9 @@ class DeviceSession:
             finally:
                 if not getattr(simulation, "active", getattr(simulation, "running", False)):
                     with self._lock:
-                        self._retired_simulations.discard(simulation)
+                        self._retired_simulations = [
+                            item for item in self._retired_simulations if item is not simulation
+                        ]
         self._stop_polling(poller, use_current=False)
         self._stop_wired_polling(wired_poller, use_current=False)
 
@@ -1811,9 +1813,7 @@ class DeviceSession:
 
             def on_created(identity: ClientIdentity) -> None:
                 created_identities.append(identity)
-                self._record_created_mount(
-                    "wired", wired_manager, connection_generation, identity
-                )
+                self._record_created_mount("wired", wired_manager, connection_generation, identity)
 
             try:
                 ok, total = ops.run_create_wired(
@@ -1942,10 +1942,7 @@ class DeviceSession:
             )
             if wired_manager is None:
                 return {"items": list(self._wired_statuses)}
-            if (
-                self.wired_manager is not wired_manager
-                or generation != self._disconnect_generation
-            ):
+            if self.wired_manager is not wired_manager or generation != self._disconnect_generation:
                 return {"items": [] if owner is not None else list(self._wired_statuses)}
             report_generation = self._report_generation
             observed_at = float(self._report_clock())
@@ -2402,10 +2399,7 @@ class DeviceSession:
                 for run in started_runs:
                     if run not in alive_runs:
                         reservation.pending_runs.discard(run)
-                if (
-                    self._capture_start_reservation is reservation
-                    and not reservation.pending_runs
-                ):
+                if self._capture_start_reservation is reservation and not reservation.pending_runs:
                     self._capture_start_reservation = None
                     reservation.finished.set()
             try:
@@ -2416,9 +2410,8 @@ class DeviceSession:
             raise
         finally:
             with self._lock:
-                if (
-                    self._capture_start_reservation is reservation
-                    and (not reservation.draining or not reservation.pending_runs)
+                if self._capture_start_reservation is reservation and (
+                    not reservation.draining or not reservation.pending_runs
                 ):
                     self._capture_start_reservation = None
                     reservation.finished.set()
@@ -2544,9 +2537,7 @@ class DeviceSession:
                 }
             self.events.publish(event)
 
-    def _on_capture_done(
-        self, iface: str, *, owner: ops.CaptureRun | None = None
-    ) -> None:
+    def _on_capture_done(self, iface: str, *, owner: ops.CaptureRun | None = None) -> None:
         self._capture_run_finished(owner)
         with self._lock:
             run = self.captures.get(iface)

@@ -203,6 +203,17 @@ def test_disconnect_keeps_simulation_visible_until_remote_stop_finishes(monkeypa
     assert s.simulations == {}
 
 
+def test_disconnect_accepts_unhashable_legacy_simulation(monkeypatch):
+    s = make_session(monkeypatch)
+    legacy = SimpleNamespace(running=False, active=False, stop=lambda: None)
+    s.simulations = {"wired": legacy}
+
+    s.disconnect()
+
+    assert s.simulations == {}
+    assert s._retired_simulations == []
+
+
 # ---------------------------------------------------------------------------
 # VIF creation: locks, limits, batch rhythm
 # ---------------------------------------------------------------------------
@@ -679,10 +690,13 @@ def test_wired_create_failure_releases_busy_state(monkeypatch, no_sleep):
 
 
 def test_wired_delete_all_uses_same_guard(monkeypatch, no_sleep):
-    s, wired = _make_allocating_connected(monkeypatch, {
-        0: {"macaddr": "02:00:00:00:00:00", "vlan_id": None},
-        1: {"macaddr": "02:00:00:00:00:01", "vlan_id": None},
-    })
+    s, wired = _make_allocating_connected(
+        monkeypatch,
+        {
+            0: {"macaddr": "02:00:00:00:00:00", "vlan_id": None},
+            1: {"macaddr": "02:00:00:00:00:01", "vlan_id": None},
+        },
+    )
     initial_apply_calls = wired.apply_calls
     blocked_job, release, _, probe_calls = _start_blocked_wired_create(s, monkeypatch)
     try:
@@ -845,8 +859,9 @@ def test_lan_ip_changes_are_exclusive(monkeypatch):
     monkeypatch.setattr(
         s.jobs,
         "submit",
-        lambda kind, fn, device_id="": submitted.append((kind, fn))
-        or SimpleNamespace(state="queued", cancel=lambda: None),
+        lambda kind, fn, device_id="": (
+            submitted.append((kind, fn)) or SimpleNamespace(state="queued", cancel=lambda: None)
+        ),
     )
 
     s.apply_lan_ip("192.168.1.2")
@@ -863,8 +878,9 @@ def test_lan_ip_refused_after_shutdown_claim(monkeypatch):
     monkeypatch.setattr(
         s.jobs,
         "submit",
-        lambda kind, fn, device_id="": submitted.append((kind, fn))
-        or SimpleNamespace(state="queued", cancel=lambda: None),
+        lambda kind, fn, device_id="": (
+            submitted.append((kind, fn)) or SimpleNamespace(state="queued", cancel=lambda: None)
+        ),
     )
 
     with pytest.raises(session_mod.SessionError, match="Shutting down"):
@@ -1075,15 +1091,33 @@ class LeaseUbus(FakeUbusClient):
             values = self.network if params["config"] == "network" else self.wireless
             return {"values": {name: dict(section) for name, section in values.items()}}
         if obj == "network.interface" and method == "dump":
-            return {"interface": [{
-                "interface": "vif0_net", "up": self.bound, "pending": False, "available": True,
-                "autostart": True, "dynamic": False, "uptime": 30,
-                "device": "phy1-sta0", "l3_device": "phy1-sta0", "ipv6-address": [],
-                "ipv4-address": [{"address": self.ip, "mask": 24}] if self.bound else [],
-                "route": [
-                    {"target": "0.0.0.0", "mask": 0, "nexthop": self.gateway, "metric": 2000}
-                ] if self.bound else [],
-            }]}
+            return {
+                "interface": [
+                    {
+                        "interface": "vif0_net",
+                        "up": self.bound,
+                        "pending": False,
+                        "available": True,
+                        "autostart": True,
+                        "dynamic": False,
+                        "uptime": 30,
+                        "device": "phy1-sta0",
+                        "l3_device": "phy1-sta0",
+                        "ipv6-address": [],
+                        "ipv4-address": [{"address": self.ip, "mask": 24}] if self.bound else [],
+                        "route": [
+                            {
+                                "target": "0.0.0.0",
+                                "mask": 0,
+                                "nexthop": self.gateway,
+                                "metric": 2000,
+                            }
+                        ]
+                        if self.bound
+                        else [],
+                    }
+                ]
+            }
         if obj == "iwinfo" and method == "assoclist":
             return {"results": [{"mac": "02:00:00:00:00:01", "signal": -40}] if self.bound else []}
         if obj == "rc" and method == "init":
@@ -1150,9 +1184,11 @@ def test_policy_repair_uses_the_requested_binding_snapshot(monkeypatch):
     client.network.pop("vif0_rt")
     client.set_lease("192.168.88.12", "192.168.88.2")
 
-    assert manager.ensure_policy_routes(bindings={
-        0: {"ip": "192.168.88.10", "gateway": "192.168.88.1"},
-    })
+    assert manager.ensure_policy_routes(
+        bindings={
+            0: {"ip": "192.168.88.10", "gateway": "192.168.88.1"},
+        }
+    )
     assert client.network["vif0_rule"]["src"] == "192.168.88.10/32"
     assert client.network["vif0_rt"]["gateway"] == "192.168.88.1"
     assert client.commits == 1
@@ -1616,9 +1652,7 @@ def test_concurrent_capture_starts_only_open_one_run(monkeypatch, tmp_path):
         with pytest.raises(session_mod.SessionError, match="Capture already in progress"):
             first_session.capture_start("", {"2g": {"channel": 1, "bandwidth": "HT20"}})
 
-        other = second_session.capture_start(
-            "", {"2g": {"channel": 1, "bandwidth": "HT20"}}
-        )
+        other = second_session.capture_start("", {"2g": {"channel": 1, "bandwidth": "HT20"}})
         assert other["ifaces"] == ["mon0"]
     finally:
         release.set()
@@ -1831,8 +1865,8 @@ def test_capture_start_reservation_blocks_lan_ip_change(monkeypatch, tmp_path):
     monkeypatch.setattr(
         s.jobs,
         "submit",
-        lambda kind, fn, device_id="": submitted.append(kind) or SimpleNamespace(
-            state="done", cancel=lambda: None
+        lambda kind, fn, device_id="": (
+            submitted.append(kind) or SimpleNamespace(state="done", cancel=lambda: None)
         ),
     )
     started = threading.Thread(
@@ -1985,8 +2019,13 @@ def blocked_lease_poll(monkeypatch):
     try:
         assert entered.wait(2), "poll never reached the binding read"
         yield SimpleNamespace(
-            session=session, client=client, manager=manager,
-            entered=entered, release=release, poller=poller, vif_events=vif_events,
+            session=session,
+            client=client,
+            manager=manager,
+            entered=entered,
+            release=release,
+            poller=poller,
+            vif_events=vif_events,
             cleanup_threads=cleanup_threads,
         )
     finally:
@@ -2285,9 +2324,7 @@ def test_shutdown_uses_new_wired_manager_after_reconnect(monkeypatch, tmp_path):
         old_manager = _ReportWirelessManager()
         s._on_connected(old_manager, old_manager.get_radios(), "h", "root", "pw")
         assert s.wired_manager is old_wired
-        old_mount_id = store.find_mount_id(
-            "dev-a", "wired", 0, "02:00:00:00:00:0a", 100.0
-        )
+        old_mount_id = store.find_mount_id("dev-a", "wired", 0, "02:00:00:00:00:0a", 100.0)
         assert old_mount_id is not None
         s.disconnect()
 
@@ -2295,9 +2332,7 @@ def test_shutdown_uses_new_wired_manager_after_reconnect(monkeypatch, tmp_path):
         new_manager = _ReportWirelessManager()
         s._on_connected(new_manager, new_manager.get_radios(), "new-h", "root", "pw")
         assert s.wired_manager is new_wired
-        new_mount_id = store.find_mount_id(
-            "dev-a", "wired", 1, "02:00:00:00:00:0b", 110.0
-        )
+        new_mount_id = store.find_mount_id("dev-a", "wired", 1, "02:00:00:00:00:0b", 110.0)
         assert new_mount_id is not None
         s.disconnect()
         assert old_wired.cleanup_calls == 0
