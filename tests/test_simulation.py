@@ -293,7 +293,8 @@ def test_continuous_command_quotes_url_pool_and_paths():
     masked = cmd
     for value in (evil_url, status_path, pid_path):
         masked = masked.replace(shlex.quote(value), "<Q>")
-    assert "rm -rf" not in masked
+    assert "rm -rf /" not in masked
+    assert 'rm -rf "$sim_launch_lock"' in masked
     assert "--fail" in cmd
     assert "while" in cmd
 
@@ -397,13 +398,23 @@ def test_continuous_command_retries_failed_downloads_without_finishing(tmp_path)
     assert run.returncode == 0, run.stderr
     try:
         deadline = time.monotonic() + 5
+        summaries = {}
         while time.monotonic() < deadline:
-            if log.exists() and len(log.read_text().splitlines()) >= 2:
+            if Path(str(status) + ".1").exists():
+                try:
+                    summaries = simulation_module.parse_cycle_summaries(
+                        Path(str(status) + ".1").read_text(), run_id="run-b"
+                    )
+                except PermissionError:
+                    pass
+            if (
+                log.exists()
+                and len(log.read_text().splitlines()) >= 2
+                and summaries.get(1) is not None
+                and summaries[1].failures >= 2
+            ):
                 break
             time.sleep(0.05)
-        summaries = simulation_module.parse_cycle_summaries(
-            Path(str(status) + ".1").read_text(), run_id="run-b"
-        )
         assert summaries[1].failures >= 2
         assert summaries[1].successes == 0
     finally:
@@ -420,3 +431,66 @@ def test_continuous_command_retries_failed_downloads_without_finishing(tmp_path)
             timeout=10,
             env=env,
         )
+
+
+@pytest.mark.skipif(not BASH.exists(), reason="git-bash not installed")
+def test_stop_waits_for_curl_pid_publication_and_kills_running_curl(tmp_path):
+    curl_pid = tmp_path / "curl.pid"
+    status = tmp_path / "status"
+    pids = tmp_path / "pids"
+    cmd = simulation_module.build_continuous_start_command(
+        [DownloadTarget(1, "wcl1", "10.0.0.2")],
+        ["https://a.test/file"],
+        "128K",
+        posix_path(status),
+        posix_path(pids),
+        run_id="run-stop-race",
+    )
+    # Widen the real fork -> PID assignment gap without changing production code.
+    cmd = cmd.replace("    sim_curl_pid=$!", "    sleep 0.3\n    sim_curl_pid=$!", 1)
+    env = {
+        **os.environ,
+        "SIM_CURL_PID": posix_path(curl_pid),
+    }
+    fake = "curl() { exec sh -c 'echo $$ > \"$SIM_CURL_PID\"; exec sleep 5'; }\n"
+    run = subprocess.run(
+        [str(BASH), "--noprofile", "--norc", "-c", fake + cmd],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        env=env,
+    )
+    assert run.returncode == 0, run.stderr
+    try:
+        deadline = time.monotonic() + 3
+        while not curl_pid.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert curl_pid.exists(), "fake curl never published its PID"
+        stop = simulation_module.build_stop_command(posix_path(pids))
+        stopped = subprocess.run(
+            [str(BASH), "--noprofile", "--norc", "-c", stop],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            env=env,
+        )
+        assert stopped.returncode == 0, stopped.stderr
+        pid = curl_pid.read_text().strip()
+        alive = subprocess.run(
+            [str(BASH), "--noprofile", "--norc", "-c", f'kill -0 "{pid}"'],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            env=env,
+        )
+        assert alive.returncode != 0, "curl survived a successful stop"
+    finally:
+        if curl_pid.exists():
+            pid = curl_pid.read_text().strip()
+            subprocess.run(
+                [str(BASH), "--noprofile", "--norc", "-c", f'kill -9 "{pid}" 2>/dev/null'],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                env=env,
+            )

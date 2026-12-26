@@ -36,6 +36,7 @@ from bpi_vif_manager.webapp.simulation import (
     SimulationCapacityError,
     SimulationSession,
     SimulationSshError,
+    SimulationStartCancelledError,
     SimulationToolError,
 )
 from bpi_vif_manager.wired_manager import WiredManager
@@ -87,6 +88,15 @@ class _CaptureStartReservation:
         self.finished = threading.Event()
         self.draining = False
         self.pending_runs: set[Any] = set()
+
+
+class _SimulationStartReservation:
+    """Admission and cancellation token for one simulation start request."""
+
+    def __init__(self, client_type: str) -> None:
+        self.client_type = client_type
+        self.cancelled = threading.Event()
+        self.finished = threading.Event()
 
 
 class _VifPoller(threading.Thread):
@@ -178,7 +188,7 @@ class DeviceSession:
 
         self.manager: WirelessManager | None = None
         self._last_wireless_manager: WirelessManager | None = None
-        self._vif_create_lock = threading.Lock()
+        self._vif_create_lock = threading.RLock()
         self._wired_mutation_lock = threading.Lock()
         self.wired_manager: WiredManager | None = None
         self._last_wired_manager: WiredManager | None = None
@@ -209,6 +219,8 @@ class DeviceSession:
         self._capture_start_reservation: _CaptureStartReservation | None = None
         self.simulations: dict[str, SimulationSession] = {}
         self._retired_simulations: list[SimulationSession] = []
+        self._simulation_start_reservations: set[_SimulationStartReservation] = set()
+        self._simulation_stop_errors: dict[str, str] = {}
         self._vif_statuses: list[dict] = []
         self._wired_statuses: list[dict] = []
         self._report_store: MonitorStore | None = None
@@ -267,40 +279,62 @@ class DeviceSession:
         if error is not None:
             raise error
 
+    @staticmethod
+    def _simulation_is_active(sim: Any) -> bool:
+        return bool(getattr(sim, "active", getattr(sim, "running", False)))
+
     def _stop_simulation(
         self, client_type: str, *, simulation: SimulationSession | None = None
-    ) -> None:
+    ) -> bool:
         """Stop one type's simulation when it runs (spec §5.6 lifecycle).
 
         A disruptive operation must only stop the affected client type's
         simulation; the other type keeps downloading.
         """
         sim = simulation if simulation is not None else self.simulations.get(client_type)
-        if sim is None or not getattr(sim, "active", getattr(sim, "running", False)):
-            return
+        if sim is None:
+            return True
+        if not self._simulation_is_active(sim):
+            self._simulation_stop_errors.pop(client_type, None)
+            return True
         try:
             sim.stop()
-        except Exception:  # noqa: BLE001 - a kill failure must not block the op
-            pass
+        except Exception as error:  # noqa: BLE001 - retain ownership and report the failure
+            self._simulation_stop_errors[client_type] = str(error)
+            self.log("ERROR", "sim_stop_unconfirmed", error=error)
+            return False
+        if self._simulation_is_active(sim):
+            message = "simulation remains active after stop"
+            self._simulation_stop_errors[client_type] = message
+            self.log("ERROR", "sim_stop_unconfirmed", error=message)
+            return False
+        self._simulation_stop_errors.pop(client_type, None)
+        return True
 
     def _stop_all_simulations(self) -> None:
-        for client_type in ("wired", "wireless"):
-            self._stop_simulation(client_type)
         with self._lock:
+            current = list(self.simulations.items())
             retired = list(self._retired_simulations)
+        seen: set[int] = set()
+        for client_type, sim in current:
+            seen.add(id(sim))
+            self._stop_simulation(client_type, simulation=sim)
         for sim in retired:
-            try:
-                sim.stop()
-            except Exception:  # noqa: BLE001 - explicit exit continues other cleanup
-                pass
+            if id(sim) in seen:
+                continue
+            client_type = getattr(sim, "client_type", "wired")
+            seen.add(id(sim))
+            self._stop_simulation(client_type, simulation=sim)
 
     def has_active_or_pending_simulation(self) -> bool:
         """Include current simulations and disconnect teardowns still in flight."""
         with self._lock:
+            if self._simulation_start_reservations:
+                return True
             simulations = list(self.simulations.values()) + list(self._retired_simulations)
         for sim in simulations:
             try:
-                if getattr(sim, "active", getattr(sim, "running", False)):
+                if self._simulation_is_active(sim):
                     return True
             except Exception:  # noqa: BLE001 - unknown activity blocks automatic cleanup
                 return True
@@ -732,6 +766,7 @@ class DeviceSession:
                     "wired_interval": self.wired_interval_s,
                 },
                 "captures": self.capture_statuses(),
+                "simulation_stop_errors": dict(self._simulation_stop_errors),
                 "language": self.language,
                 "default_save_dir": self.default_save_dir(),
                 "default_save_dir_resolved": str(localfs.resolve_save_dir("")),
@@ -1326,10 +1361,18 @@ class DeviceSession:
             "scan", lambda job: self._job_scan(job, radio_name), device_id=self.device_id
         )
 
-    def _job_scan(self, _job: Job, radio_name: str) -> dict:
+    def _job_scan(self, job: Job, radio_name: str) -> dict:
+        with self._vif_create_lock:
+            return self._job_scan_locked(job, radio_name)
+
+    def _job_scan_locked(self, _job: Job, radio_name: str) -> dict:
         if self._lan_ip_change_in_progress():
             raise SessionError(self.tr("lan_ip_busy"))
-        if not self.manager:
+        with self._lock:
+            manager = self.manager
+            connection_generation = self._connection_generation
+            disconnect_generation = self._disconnect_generation
+        if not manager:
             raise SessionError(self.tr("not_connected"))
         if self.vif_op_in_progress:
             self.log("WARN", "vif_op_in_progress")
@@ -1339,10 +1382,17 @@ class DeviceSession:
             raise SessionError(self.tr("scan_blocked_max_vifs", max=self.max_stas))
         self.log("INFO", "scanning_on", radio=radio_name)
         try:
-            aps = ops.run_scan(self.manager, radio_name)
+            aps = ops.run_scan(manager, radio_name)
         except Exception as e:  # noqa: BLE001
             self.log("ERROR", "scan_failed", error=e)
             raise SessionError(self.tr("scan_failed", error=e)) from e
+        with self._lock:
+            if (
+                manager is not self.manager
+                or connection_generation != self._connection_generation
+                or disconnect_generation != self._disconnect_generation
+            ):
+                raise SessionError(self.tr("not_connected"))
         self.log("INFO", "scan_complete", count=len(aps))
         self.events.publish(
             {
@@ -1383,6 +1433,22 @@ class DeviceSession:
         )
 
     def _job_create_vifs(
+        self,
+        job: Job,
+        radio_name: str,
+        ssid: str,
+        bssid: str,
+        encryption: str,
+        key: str,
+        count: int,
+        compat_frequency: int | None = None,
+    ) -> dict:
+        with self._vif_create_lock:
+            return self._job_create_vifs_locked(
+                job, radio_name, ssid, bssid, encryption, key, count, compat_frequency
+            )
+
+    def _job_create_vifs_locked(
         self,
         job: Job,
         radio_name: str,
@@ -1473,7 +1539,7 @@ class DeviceSession:
             self._record_created_mount("wireless", manager, connection_generation, identity)
 
         try:
-            with self._vif_create_lock, self._policy_route_lock:
+            with self._policy_route_lock:
                 if cancelled():
                     raise JobCancelledError()
                 created = ops.run_create_vifs(
@@ -1535,6 +1601,10 @@ class DeviceSession:
         )
 
     def _job_delete_vifs(self, _job: Job, indices: list[int]) -> dict:
+        with self._vif_create_lock:
+            return self._job_delete_vifs_locked(_job, indices)
+
+    def _job_delete_vifs_locked(self, _job: Job, indices: list[int]) -> dict:
         self._raise_if_operations_closed()
         if self._lan_ip_change_in_progress():
             raise SessionError(self.tr("lan_ip_busy"))
@@ -1599,6 +1669,10 @@ class DeviceSession:
         )
 
     def _job_delete_all_vifs(self, _job: Job) -> dict:
+        with self._vif_create_lock:
+            return self._job_delete_all_vifs_locked(_job)
+
+    def _job_delete_all_vifs_locked(self, _job: Job) -> dict:
         if self._lan_ip_change_in_progress():
             raise SessionError(self.tr("lan_ip_busy"))
         manager = self.manager
@@ -1663,6 +1737,10 @@ class DeviceSession:
         )
 
     def _job_reconnect_vifs(self, job: Job, indices: list[int]) -> dict:
+        with self._vif_create_lock:
+            return self._job_reconnect_vifs_locked(job, indices)
+
+    def _job_reconnect_vifs_locked(self, job: Job, indices: list[int]) -> dict:
         if self._lan_ip_change_in_progress():
             raise SessionError(self.tr("lan_ip_busy"))
         manager = self.manager
@@ -2038,6 +2116,36 @@ class DeviceSession:
         *,
         urls: Sequence[str] | None = None,
     ) -> dict:
+        with self._lock:
+            closed_error = self._operation_closed_error_locked()
+            if closed_error is not None:
+                raise closed_error
+            reservation = _SimulationStartReservation(client_type)
+            self._simulation_start_reservations.add(reservation)
+        try:
+            return self._simulation_start_reserved(
+                client_type,
+                url,
+                rate_limit_mbps,
+                indices,
+                reservation=reservation,
+                urls=urls,
+            )
+        finally:
+            with self._lock:
+                self._simulation_start_reservations.discard(reservation)
+            reservation.finished.set()
+
+    def _simulation_start_reserved(
+        self,
+        client_type: str,
+        url: str,
+        rate_limit_mbps: float,
+        indices: list[int] | Literal["all"],
+        *,
+        reservation: _SimulationStartReservation,
+        urls: Sequence[str] | None = None,
+    ) -> dict:
         """Start one client type's simulation; return the runner's start result.
 
         Ported from the device route: LAN-IP-change guard, policy-route
@@ -2056,6 +2164,7 @@ class DeviceSession:
             raise SessionError(message, code="sim_invalid_url") from error
         if self._lan_ip_change_in_progress():
             raise SessionError(self.tr("lan_ip_busy"))
+        self._clear_retired_simulation_for_start(client_type)
         sim = self.simulations.get(client_type)
         if sim is None:
             raise SessionError(self.tr("not_connected"))
@@ -2070,6 +2179,12 @@ class DeviceSession:
                 self.log("WARN", "policy_route_failed", error=e)
         try:
             targets = self.sim_targets(client_type, indices)
+            with self._lock:
+                closed_error = self._operation_closed_error_locked()
+                if closed_error is not None:
+                    raise closed_error
+                if reservation.cancelled.is_set():
+                    raise SessionError(self.tr("server_stopping"), code="server_stopping")
             result = sim.start(targets, url, rate_limit_mbps, urls=normalized_urls)
         except SimulationBusyError as e:
             self.log("WARN", "sim_busy")
@@ -2097,6 +2212,8 @@ class DeviceSession:
                 ),
                 code="sim_capacity_exhausted",
             ) from e
+        except SimulationStartCancelledError as e:
+            raise SessionError(self.tr("sim_start_cancelled"), code="sim_start_cancelled") from e
         if normalized_urls:
             self.log(
                 "INFO",
@@ -2113,18 +2230,71 @@ class DeviceSession:
     def simulation_stop(self, client_type: str) -> dict:
         """Stop one client type's simulation; no-op when none was ever started."""
         sim = self.simulations.get(client_type)
-        if sim is None:
-            return {"stopped": 0}
+        retired = None
+        with self._lock:
+            retired_candidates = [
+                item
+                for item in self._retired_simulations
+                if getattr(item, "client_type", client_type) == client_type
+            ]
+            active_retired = next(
+                (item for item in retired_candidates if self._simulation_is_active(item)),
+                None,
+            )
+            retired = active_retired or (retired_candidates[0] if retired_candidates else None)
+        if retired is not None and (
+            sim is None or active_retired is not None or not self._simulation_is_active(sim)
+        ):
+            sim = retired
+        elif sim is None:
+            if retired is None:
+                return {"stopped": 0}
+            sim = retired
         try:
             result = sim.stop()
         except SimulationSshError as e:
+            self._simulation_stop_errors[client_type] = str(e)
             self.log("ERROR", "sim_stop_unconfirmed", error=e)
             raise SessionError(
                 self.tr("sim_stop_unconfirmed", error=e), code="sim_stop_unconfirmed"
             ) from e
+        if self._simulation_is_active(sim):
+            message = "simulation remains active after stop"
+            self._simulation_stop_errors[client_type] = message
+            self.log("ERROR", "sim_stop_unconfirmed", error=message)
+            raise SessionError(
+                self.tr("sim_stop_unconfirmed", error=message), code="sim_stop_unconfirmed"
+            )
+        if retired is not None:
+            with self._lock:
+                self._retired_simulations = [
+                    item for item in self._retired_simulations if item is not retired
+                ]
+        self._simulation_stop_errors.pop(client_type, None)
         if result["stopped"]:
             self.log("INFO", "sim_stopped", count=result["stopped"])
         return result
+
+    def _clear_retired_simulation_for_start(self, client_type: str) -> None:
+        """Require a failed old run to be confirmed stopped before replacement."""
+        with self._lock:
+            retired = [
+                item
+                for item in self._retired_simulations
+                if getattr(item, "client_type", client_type) == client_type
+            ]
+        for sim in retired:
+            if not self._stop_simulation(client_type, simulation=sim):
+                detail = self._simulation_stop_errors.get(
+                    client_type, "previous simulation stop was not confirmed"
+                )
+                raise SessionError(
+                    self.tr("sim_stop_unconfirmed", error=detail), code="sim_stop_unconfirmed"
+                )
+            with self._lock:
+                self._retired_simulations = [
+                    item for item in self._retired_simulations if item is not sim
+                ]
 
     # ------------------------------------------------------------------
     # System (ports _refresh_system_info, fan, LAN IP, packages)
@@ -2591,11 +2761,20 @@ class DeviceSession:
                 raise error
             self.log("WARN", "cleanup_failed", error=error)
 
+    def _cancel_and_wait_simulation_starts(self) -> None:
+        with self._lock:
+            reservations = list(self._simulation_start_reservations)
+        for reservation in reservations:
+            reservation.cancelled.set()
+        for reservation in reservations:
+            reservation.finished.wait()
+
     def shutdown(self) -> None:
         with self._lock:
             if self._shutdown_done:
                 return
             self._shutdown_done = True
+        self._cancel_and_wait_simulation_starts()
         # A creation already committing UCI must finish its current client
         # before cleanup. The shutdown flag stops it before the next client.
         with self._vif_create_lock:
@@ -2618,6 +2797,7 @@ class DeviceSession:
             if self._removal_in_progress:
                 raise SessionError(self.tr("device_removal_in_progress", id=self.device_id))
             self._removal_in_progress = True
+        self._cancel_and_wait_simulation_starts()
         try:
             with self._vif_create_lock:
                 pass
@@ -2747,6 +2927,17 @@ class DeviceSession:
             self.log("WARN", "cleanup_skipped_lan_change")
             if for_removal:
                 raise SessionError(self.tr("cleanup_skipped_lan_change"))
+
+        with self._lock:
+            simulation_errors = dict(self._simulation_stop_errors)
+        if simulation_errors:
+            detail = "; ".join(
+                f"{client_type}: {message}"
+                for client_type, message in sorted(simulation_errors.items())
+            )
+            raise SessionError(
+                self.tr("sim_stop_unconfirmed", error=detail), code="sim_stop_unconfirmed"
+            )
 
 
 def _dc(obj: Any) -> dict:

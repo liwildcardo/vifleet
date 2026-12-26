@@ -16,6 +16,8 @@
 - 有线/无线仿真状态和 PID/停止文件保持独立。
 - 保留每类 200 并发准入；无 IP 目标 skipped，无线资格不变。
 - 旧单 `url` API 请求保留单次语义；所有 UI 入口使用 `urls` 预置池进入持续语义。
+- 停止失败保留所有权，重连后未确认旧运行停止则拒绝新启动；显式退出返回真实清理结果并允许失败重试。
+- 扫描与无线变更全程串行化，旧轮询线程和旧连接 generation 必须隔离。
 - URL 必须 Shell 引用，报告只保存主机名。
 - 不新增运行依赖，不修改抓包和报告判定。
 - 版本从 `1.1.2` 递增到 `1.2.0`，标签为 `v1.2.0`。
@@ -72,7 +74,7 @@
 **Interfaces:**
 - `normalize_download_urls(urls: str | Sequence[str]) -> tuple[str, ...]`
 - `build_start_command(...) -> str` 保留旧单次协议；新增 `build_continuous_start_command(targets, urls, rate_arg, status_path, pid_path, reset=True, *, run_id: str = "run") -> str`
-- `build_stop_command(pid_path: str, running_path: str | None = None) -> str`
+- `build_stop_command(pid_path: str) -> str`，运行标记由 pid path 派生；停止等待 curl 启动锁并验证记录的进程已消失
 - `parse_cycle_summaries(status_text: str) -> dict[int, DownloadCycleSummary]`
 
 - [ ] 添加真实 POSIX shell 失败测试：fake curl 记录参数，连续出现多个文件且相邻文件不同；HTTP/失败 curl 后继续下一轮。

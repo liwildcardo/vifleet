@@ -65,6 +65,16 @@ class ShutdownGuard:
                 timer.cancel()
             return True
 
+    def reset_for_retry(self) -> bool:
+        """Release a failed cleanup claim so the user can retry explicit Exit."""
+        with self._lock:
+            if not self._cleanup_dispatched:
+                return False
+            self._stopping = False
+            self._cleanup_dispatched = False
+            self._auto_claimed = False
+            return True
+
     def client_connected(self) -> None:
         with self._lock:
             self._clients += 1

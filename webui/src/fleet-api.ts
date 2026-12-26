@@ -807,14 +807,14 @@ export function apiSetLanguage(lang: 'en' | 'zh'): Promise<unknown> {
   return post<unknown>('/api/language', { lang });
 }
 
-/** Ask the backend to clean up and exit; a dropped response means it is stopping. */
-export async function apiShutdown(): Promise<void> {
-  try {
-    await post<unknown>('/api/shutdown');
-  } catch (e) {
-    if (e instanceof ApiError && e.network) return;
-    throw e;
-  }
+export interface ShutdownResult {
+  stopping: boolean;
+  cleaned: boolean;
+}
+
+/** Ask the backend to clean up and wait for a confirmed result. */
+export function apiShutdown(): Promise<ShutdownResult> {
+  return post<ShutdownResult>('/api/shutdown');
 }
 
 /** Local filesystem browser (the capture save-directory picker uses this). */

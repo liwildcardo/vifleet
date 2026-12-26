@@ -32,9 +32,7 @@ def _fake_project(root: Path) -> Path:
     pydir = root / "runtime" / "python"
     pydir.mkdir(parents=True)
     (pydir / "python.exe").write_bytes(b"MZ fake")
-    (pydir / "python312._pth").write_text(
-        "Lib\\site-packages\n..\\..\\src\n", encoding="utf-8"
-    )
+    (pydir / "python312._pth").write_text("Lib\\site-packages\n..\\..\\src\n", encoding="utf-8")
     pkg = root / "src" / "bpi_vif_manager"
     pkg.mkdir(parents=True)
     (pkg / "__init__.py").write_text("", encoding="utf-8")
@@ -61,6 +59,19 @@ def test_static_sync_check(tmp_path):
     # identical -> None
     (dist_dir / "index.html").write_text("<html>A</html>")
     assert check_static_sync(static_dir, dist_dir) is None
+
+
+def test_static_sync_detects_changed_asset_contents(tmp_path):
+    static_dir = tmp_path / "static"
+    dist_dir = tmp_path / "dist"
+    (static_dir / "assets").mkdir(parents=True)
+    (dist_dir / "assets").mkdir(parents=True)
+    (static_dir / "index.html").write_text("<html>A</html>")
+    (dist_dir / "index.html").write_text("<html>A</html>")
+    (static_dir / "assets" / "app.js").write_text("old")
+    (dist_dir / "assets" / "app.js").write_text("new")
+
+    assert check_static_sync(static_dir, dist_dir) is not None
 
 
 def test_resolve_version_prefers_cli():

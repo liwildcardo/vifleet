@@ -76,6 +76,10 @@ class SimulationCapacityError(Exception):
         )
 
 
+class SimulationStartCancelledError(Exception):
+    """A pending start was cancelled before it could leave a device-side worker."""
+
+
 class SimulationSession:
     def __init__(
         self,
@@ -103,6 +107,7 @@ class SimulationSession:
         self._report_sink = report_sink
         self._resolve_mount = resolve_mount
         self._lock = threading.RLock()
+        self._start_cancel_lock = threading.Lock()
         self._rows: dict[int, dict[str, Any]] = {}
         self._queue: list[DownloadTarget] = []
         self._url = ""
@@ -123,6 +128,10 @@ class SimulationSession:
         self._rate_mbps: float | None = None
         self._target_host = ""
         self._activity_depth = 0
+        self._start_cancelled = False
+        self._activity_idle = threading.Event()
+        self._activity_idle.set()
+        self._run_generation = 0
 
     @property
     def running(self) -> bool:
@@ -208,14 +217,24 @@ class SimulationSession:
         urls: Sequence[str] | None = None,
     ) -> dict[str, Any]:
         with self._lock:
-            if self._running or self._activity_depth > 0:
+            if (
+                self._running
+                or self._activity_depth > 0
+                or (self._thread is not None and self._thread.is_alive())
+            ):
                 raise SimulationBusyError("a simulation is already running")
             self._activity_depth += 1
+        with self._start_cancel_lock:
+            self._start_cancelled = False
+        with self._lock:
+            self._activity_idle.clear()
         try:
             return self._start(targets, url, rate_mbps, urls=urls)
         finally:
             with self._lock:
                 self._activity_depth -= 1
+                if self._activity_depth == 0:
+                    self._activity_idle.set()
 
     def _start(
         self,
@@ -225,6 +244,7 @@ class SimulationSession:
         *,
         urls: Sequence[str] | None = None,
     ) -> dict[str, Any]:
+        self._raise_if_start_cancelled()
         if urls is not None:
             download_urls = normalize_download_urls(urls)
             continuous = True
@@ -248,12 +268,14 @@ class SimulationSession:
                 return {"started": 0, "queued": 0, "skipped": skipped}
             if continuous and len(queue) > MAX_CONCURRENT:
                 raise SimulationCapacityError(MAX_CONCURRENT, len(queue), 0)
+            self._raise_if_start_cancelled()
             probe = ssh_exec(self.host, self.username, "command -v curl", timeout=10)
             if probe.returncode == 255:
                 # ssh's own failure code: transport/auth, nothing ran remotely.
                 raise SimulationSshError(probe.stderr.strip() or "ssh unreachable")
             if probe.returncode != 0:
                 raise SimulationToolError("curl not found on device")
+            self._raise_if_start_cancelled()
             self._url = url if isinstance(url, str) else ""
             self._urls = download_urls
             self._continuous = continuous
@@ -350,27 +372,52 @@ class SimulationSession:
                     status="running",
                 )
             self._persist_attempts([t.index for t in first])
-            self._running = True
-            self._thread = threading.Thread(target=self._loop, daemon=True)
+            with self._lock:
+                self._running = True
+            cancelled_after_launch = self._is_start_cancelled()
+            if cancelled_after_launch:
+                raise SimulationStartCancelledError("download start cancelled after launch")
+            with self._lock:
+                self._run_generation += 1
+                generation = self._run_generation
+            self._thread = threading.Thread(target=self._loop, args=(generation,), daemon=True)
             self._thread.start()
             self._publish()
             return {"started": len(first), "queued": len(self._queue), "skipped": skipped}
 
     def stop(self) -> dict[str, Any]:
-        with self._lock:
-            if not self._running:
-                return {"stopped": 0}
-            self._activity_depth += 1
+        with self._start_cancel_lock:
+            self._start_cancelled = True
+        while True:
+            with self._lock:
+                active = self._activity_depth > 0
+                if not self._running and not active:
+                    return {"stopped": 0}
+                if self._running:
+                    self._activity_depth += 1
+                    break
+                idle = self._activity_idle
+            idle.wait()
         try:
             return self._stop()
         finally:
             with self._lock:
                 self._activity_depth -= 1
 
+    def _raise_if_start_cancelled(self) -> None:
+        with self._start_cancel_lock:
+            if self._start_cancelled:
+                raise SimulationStartCancelledError("download start cancelled")
+
+    def _is_start_cancelled(self) -> bool:
+        with self._start_cancel_lock:
+            return self._start_cancelled
+
     def _stop(self) -> dict[str, Any]:
         with self._lock:
             if not self._running:
                 return {"stopped": 0}
+            old_thread = self._thread
             try:
                 result = ssh_exec(
                     self.host,
@@ -400,10 +447,16 @@ class SimulationSession:
                     stopped += 1
             self._persist_attempts()
             self._queue = []
+            self._run_generation += 1
             self._running = False
+            self._thread = None
             self._wake.set()
             self._publish()
-            return {"stopped": stopped}
+        if old_thread is not None and old_thread is not threading.current_thread():
+            old_thread.join(timeout=15)
+            if old_thread.is_alive():
+                raise SimulationSshError("previous simulation poller did not stop")
+        return {"stopped": stopped}
 
     # ------------------------------------------------------------------
     # internals
@@ -469,12 +522,14 @@ class SimulationSession:
             except Exception:  # noqa: BLE001 - logging must never kill the runner
                 pass
 
-    def _tick(self, now: float | None = None) -> None:
+    def _tick(self, now: float | None = None, generation: int | None = None) -> None:
         supplied_now = now
         now = time.monotonic() if supplied_now is None else supplied_now
         observed_at = float(self._wall_clock()) if supplied_now is None else float(supplied_now)
         with self._lock:
             if not self._running:
+                return
+            if generation is not None and generation != self._run_generation:
                 return
             ifaces = sorted({r["iface"] for r in self._rows.values()})
             try:
@@ -536,7 +591,7 @@ class SimulationSession:
                         row["index"],
                         observed_at=observed_at,
                         status="running",
-                        exit_code=row["last_exit_code"],
+                        exit_code=None,
                         rx_bytes_delta=int(row["bytes"]),
                     )
                 elif row["index"] in codes:
@@ -597,14 +652,14 @@ class SimulationSession:
             self._persist_attempts()
             self._publish()
 
-    def _loop(self) -> None:
-        while self._running:
+    def _loop(self, generation: int) -> None:
+        while self._running and generation == self._run_generation:
             self._wake.wait(self._poll_interval)
             self._wake.clear()
-            if not self._running:
+            if not self._running or generation != self._run_generation:
                 break
             try:
-                self._tick()
+                self._tick(generation=generation)
             except Exception as e:  # noqa: BLE001 - never let the poll thread die
                 self._emit("ERROR", "sim_poll_error", error=e)
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 import time
 
 import pytest
@@ -569,8 +570,58 @@ def test_shutdown_route_still_stops(monkeypatch, tmp_path):
 
     body = client.post("/api/shutdown").json()
     assert body["ok"] is True
-    assert body["data"] == {"stopping": True}
+    assert body["data"] == {"stopping": False, "cleaned": True}
     assert stopped.wait(timeout=1.0)
+
+
+def test_shutdown_reports_success_only_after_cleanup_finishes(monkeypatch, tmp_path):
+    client = make_client(monkeypatch, tmp_path)
+    cleanup_started, _duplicate, release, stopped, cleanup_calls, _stop_calls = (
+        _install_blocking_shutdown(client, monkeypatch)
+    )
+    responses = []
+
+    request = threading.Thread(target=lambda: responses.append(client.post("/api/shutdown").json()))
+    request.start()
+    try:
+        assert cleanup_started.wait(timeout=1)
+        assert not responses, "shutdown acknowledged cleanup before it finished"
+    finally:
+        release.set()
+        request.join(timeout=2)
+
+    assert responses and responses[0]["ok"] is True
+    assert responses[0]["data"]["cleaned"] is True
+    assert cleanup_calls == ["cleanup"]
+    assert stopped.wait(timeout=1)
+
+
+def test_shutdown_reports_cleanup_error_and_allows_retry(monkeypatch, tmp_path):
+    from threading import Event
+
+    client = make_client(monkeypatch, tmp_path)
+    attempts = []
+    stopped = Event()
+
+    def shutdown_all():
+        attempts.append(len(attempts) + 1)
+        if len(attempts) == 1:
+            raise RuntimeError("simulation stop unconfirmed")
+
+    monkeypatch.setattr(client.app.state.fleet, "shutdown_all", shutdown_all)
+    client.app.state.on_shutdown_hook = stopped.set
+
+    first = client.post("/api/shutdown").json()
+    assert first["ok"] is False
+    assert first["error"]["code"] == "cleanup_failed"
+    assert "simulation stop unconfirmed" in first["error"]["message"]
+    assert not stopped.is_set()
+
+    second = client.post("/api/shutdown").json()
+    assert second["ok"] is True
+    assert second["data"]["cleaned"] is True
+    assert attempts == [1, 2]
+    assert stopped.wait(timeout=1)
 
 
 def test_ping_reports_stopping_once_shutdown_started(monkeypatch, tmp_path):
@@ -614,20 +665,30 @@ def test_duplicate_shutdown_waits_for_first_cleanup(monkeypatch, tmp_path):
         _install_blocking_shutdown(client, monkeypatch)
     )
 
+    responses = []
+    first_request = threading.Thread(
+        target=lambda: responses.append(client.post("/api/shutdown").json())
+    )
+    second_request = threading.Thread(
+        target=lambda: responses.append(client.post("/api/shutdown").json())
+    )
     try:
-        assert client.post("/api/shutdown").json() == {"ok": True, "data": {"stopping": True}}
+        first_request.start()
         assert cleanup_started.wait(timeout=1.0)
-        assert client.post("/api/shutdown").json() == {"ok": True, "data": {"stopping": True}}
-
+        second_request.start()
         assert not duplicate_cleanup.wait(timeout=0.1), "second request started another cleanup"
         assert cleanup_calls == ["cleanup"]
-        assert stop_calls == []
+        assert len(responses) < 2
     finally:
         release_cleanup.set()
+        first_request.join(timeout=2)
+        second_request.join(timeout=2)
 
     assert stopped.wait(timeout=1.0)
     assert cleanup_calls == ["cleanup"]
     assert stop_calls == ["stop"]
+    assert len(responses) == 2
+    assert all(response["ok"] and response["data"]["cleaned"] for response in responses)
 
 
 def test_goodbye_and_shutdown_share_one_cleanup(monkeypatch, tmp_path):
@@ -638,17 +699,23 @@ def test_goodbye_and_shutdown_share_one_cleanup(monkeypatch, tmp_path):
         _install_blocking_shutdown(client, monkeypatch)
     )
 
+    responses = []
     try:
         assert client.post("/api/goodbye").json() == {"ok": True, "data": {"scheduled": True}}
         assert cleanup_started.wait(timeout=1.0), "automatic shutdown did not start cleanup"
-        assert client.post("/api/shutdown").json() == {"ok": True, "data": {"stopping": True}}
-
+        explicit_request = threading.Thread(
+            target=lambda: responses.append(client.post("/api/shutdown").json())
+        )
+        explicit_request.start()
         assert not stopped.wait(timeout=0.1), "stop hook ran before the first cleanup finished"
         assert not duplicate_cleanup.is_set()
         assert cleanup_calls == ["cleanup"]
     finally:
         release_cleanup.set()
+        if "explicit_request" in locals():
+            explicit_request.join(timeout=2)
 
     assert stopped.wait(timeout=1.0)
     assert cleanup_calls == ["cleanup"]
     assert stop_calls == ["stop"]
+    assert responses and responses[0]["data"]["cleaned"] is True

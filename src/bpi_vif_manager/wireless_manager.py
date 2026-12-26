@@ -159,6 +159,13 @@ class WirelessManager:
         self._operation_confirmed = {}
         self._operation_deleted = set()
 
+    def _abort_config_change(self) -> None:
+        """Release operation state without confirming an unverified device change."""
+        self._pending_config_change = False
+        self._wireless_apply_pending = False
+        self._operation_confirmed = {}
+        self._operation_deleted = set()
+
     def get_radios(self) -> list[RadioInfo]:
         """Query radio configuration from UCI wireless config."""
         config = self._get_wireless_config()
@@ -412,38 +419,45 @@ class WirelessManager:
     def create_vifs(self, configs: list[VifConfig]) -> None:
         """Create multiple VIFs: configure all, then commit + restart once."""
         self._begin_config_change()
-        for cfg in configs:
-            self._configure_vif(cfg)
-
-        def confirmed_wireless_commit() -> None:
-            for cfg in configs:
-                self._operation_confirmed[cfg.index] = ClientIdentity(
-                    cfg.index,
-                    cfg.macaddr,
-                    radio=cfg.radio_name,
-                    ssid=cfg.ssid,
-                    bssid=cfg.bssid,
-                )
-                self._operation_deleted.discard(cfg.index)
-
-        self._commit_and_restart(
-            on_wireless_commit=confirmed_wireless_commit,
-            on_restart_unconfirmed=lambda: self._confirm_created_vifs(configs),
-        )
+        completed = False
         try:
             for cfg in configs:
-                if cfg.compat_frequency is not None:
-                    self._apply_sta_profile(cfg)
-                    self._sta_profiles[cfg.index] = cfg
-        except StaProfileError as profile_error:
+                self._configure_vif(cfg)
+
+            def confirmed_wireless_commit() -> None:
+                for cfg in configs:
+                    self._operation_confirmed[cfg.index] = ClientIdentity(
+                        cfg.index,
+                        cfg.macaddr,
+                        radio=cfg.radio_name,
+                        ssid=cfg.ssid,
+                        bssid=cfg.bssid,
+                    )
+                    self._operation_deleted.discard(cfg.index)
+
+            self._commit_and_restart(
+                on_wireless_commit=confirmed_wireless_commit,
+                on_restart_unconfirmed=lambda: self._confirm_created_vifs(configs),
+            )
             try:
-                self.delete_vifs([cfg.index for cfg in configs])
-            except Exception as rollback_error:
-                raise StaProfileError(
-                    f"{profile_error}; rollback failed: {rollback_error}"
-                ) from profile_error
-            raise
-        self._finish_config_change()
+                for cfg in configs:
+                    if cfg.compat_frequency is not None:
+                        self._apply_sta_profile(cfg)
+                        self._sta_profiles[cfg.index] = cfg
+            except StaProfileError as profile_error:
+                try:
+                    self.delete_vifs([cfg.index for cfg in configs])
+                except Exception as rollback_error:
+                    raise StaProfileError(
+                        f"{profile_error}; rollback failed: {rollback_error}"
+                    ) from profile_error
+                raise
+            completed = True
+        finally:
+            if completed:
+                self._finish_config_change()
+            else:
+                self._abort_config_change()
 
     def _confirm_created_vifs(self, configs: list[VifConfig]) -> bool:
         """Confirm provisioning independently of the wireless reload exit status."""
@@ -927,7 +941,7 @@ class WirelessManager:
         self._begin_config_change()
         for index in indices:
             self._remove_vif_sections(index)
-        self._sta_profiles.pop(index, None)
+            self._sta_profiles.pop(index, None)
 
         def confirmed_wireless_commit() -> None:
             self._operation_deleted.update(indices)

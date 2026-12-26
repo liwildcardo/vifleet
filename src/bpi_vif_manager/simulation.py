@@ -132,6 +132,17 @@ def build_stop_command(pid_path: str) -> str:
     """Kill every recorded curl PID; tolerant of dead PIDs and empty file."""
     running_path = f"{pid_path}.running"
     q = shlex.quote
+    launch_lock_glob = f"{q(pid_path)}.curl.[0-9]*.launch"
+    wait_for_launch_locks = "; ".join(
+        [
+            "launch_wait_failed=0",
+            "for attempt in 1 2 3 4 5; do launch_pending=0; "
+            f'for d in {launch_lock_glob}; do [ -d "$d" ] && launch_pending=1; done; '
+            '[ "$launch_pending" -eq 0 ] && break; sleep 1; done',
+            f'for d in {launch_lock_glob}; do if [ -d "$d" ]; then launch_wait_failed=1; fi; done',
+            'if [ "$launch_wait_failed" -ne 0 ]; then exit 1; fi',
+        ]
+    )
 
     def kill_recorded(signal: str, check_alive: bool) -> str:
         check = 'if kill -0 "$p" 2>/dev/null; then stop_failed=1; fi; ' if check_alive else ""
@@ -154,6 +165,7 @@ def build_stop_command(pid_path: str) -> str:
     return "; ".join(
         [
             f"rm -f {q(running_path)} || exit 1",
+            wait_for_launch_locks,
             kill_recorded("kill", False),
             "sleep 1",
             "stop_failed=0",
@@ -229,10 +241,12 @@ def build_continuous_start_command(
             '  local sim_index="$1" sim_ip="$2" sim_status_file="$3"',
             '  local sim_curl_pid_file="$4" sim_run_id="$5" sim_running_file="$6"',
             "  local sim_curl_pid= sim_cycles=0 sim_successes=0 sim_failures=0",
+            '  local sim_launch_lock="${sim_curl_pid_file}.launch"',
             "  local sim_last_code=-1 sim_last_idx=0 sim_round=0",
             "  local sim_seed sim_random sim_choice sim_url sim_code",
             "  local sim_state_run sim_state_index sim_state_path",
             '  trap \'if [ -n "$sim_curl_pid" ]; then kill "$sim_curl_pid" 2>/dev/null; fi; '
+            'if [ -n "$sim_launch_lock" ]; then rm -rf "$sim_launch_lock" 2>/dev/null; fi; '
             "exit 0' TERM INT",
             "  trap '' HUP",
             '  : > "$sim_curl_pid_file"',
@@ -253,15 +267,23 @@ def build_continuous_start_command(
             "    sim_last_idx=$sim_choice",
             '    sim_write_state "$sim_run_id" "$sim_index" "$sim_status_file" "$sim_cycles" '
             '"$sim_successes" "$sim_failures" "$sim_last_code" "$sim_last_idx"',
-            f'    curl -k -L --fail -A {q(USER_AGENT)} --interface "$sim_ip" '
+            "    sim_code=125",
+            '    if mkdir "$sim_launch_lock" 2>/dev/null; then',
+            '      if [ "$(cat "$sim_running_file" 2>/dev/null)" = "$sim_run_id" ]; then',
+            f'        curl -k -L --fail -A {q(USER_AGENT)} --interface "$sim_ip" '
             "--connect-timeout 15 --speed-limit 1 --speed-time 30 "
             f'--limit-rate {q(rate_arg)} -o /dev/null "$sim_url" >/dev/null 2>&1 &',
-            "    sim_curl_pid=$!",
-            '    printf \'%s\\n\' "$sim_curl_pid" > "$sim_curl_pid_file"',
-            '    wait "$sim_curl_pid"',
-            "    sim_code=$?",
-            "    sim_curl_pid=",
-            '    : > "$sim_curl_pid_file"',
+            "        sim_curl_pid=$!",
+            '        printf \'%s\\n\' "$sim_curl_pid" > "$sim_curl_pid_file"',
+            "      fi",
+            '      rmdir "$sim_launch_lock" 2>/dev/null || rm -rf "$sim_launch_lock"',
+            "    fi",
+            '    if [ -n "$sim_curl_pid" ]; then',
+            '      wait "$sim_curl_pid"',
+            "      sim_code=$?",
+            "      sim_curl_pid=",
+            '      : > "$sim_curl_pid_file"',
+            "    fi",
             "    sim_cycles=$((sim_cycles + 1))",
             '    if [ "$sim_code" -eq 0 ]; then sim_successes=$((sim_successes + 1)); '
             "else sim_failures=$((sim_failures + 1)); fi",

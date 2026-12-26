@@ -560,6 +560,10 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "en": "Download stop was not confirmed; clients remain running: {error}",
         "zh": "未确认下载已停止，客户端仍保持运行：{error}",
     },
+    "sim_start_cancelled": {
+        "en": "Simulation start was cancelled by a stop or shutdown request.",
+        "zh": "仿真启动已因停止或退出请求取消。",
+    },
     "sim_queued": {
         "en": "{count} client(s) queued (concurrency cap {cap}).",
         "zh": "{count} 个客户端排队（并发上限 {cap}）。",

@@ -719,6 +719,20 @@ def create_app(fleet: FleetManager) -> FastAPI:
     # Shutdown lifecycle (explicit exit + tab-close goodbye guard)
     # ------------------------------------------------------------------
 
+    shutdown_done = threading.Event()
+    shutdown_done.set()
+    app.state.shutdown_status = {"state": "idle", "errors": {}}
+    app.state.explicit_shutdown_requested = False
+    app.state.shutdown_hook_dispatched = False
+
+    def _run_shutdown_hook_once() -> None:
+        if app.state.shutdown_hook_dispatched:
+            return
+        app.state.shutdown_hook_dispatched = True
+        hook = getattr(app.state, "on_shutdown_hook", None)
+        if hook is not None:
+            hook()
+
     def _cleanup_and_stop() -> None:
         # Device cleanup can block on network I/O and must never hang the
         # request or the graceful-shutdown sequence (callers run this in a
@@ -730,17 +744,29 @@ def create_app(fleet: FleetManager) -> FastAPI:
                 sampler.stop()
             except Exception:  # noqa: BLE001 - cleanup must continue
                 pass
+        errors: dict[str, str] = {}
         try:
-            fleet.shutdown_all()
-        finally:
-            hook = getattr(app.state, "on_shutdown_hook", None)
-            if hook is not None:
-                hook()
-
-    def _begin_shutdown() -> None:
-        if not app.state.shutdown_guard.begin_stopping():
+            result = fleet.shutdown_all()
+            if isinstance(result, dict):
+                errors.update(result.get("errors", {}))
+        except Exception as error:  # noqa: BLE001 - explicit exit must report cleanup failures
+            errors["fleet"] = str(error)
+        if errors:
+            app.state.shutdown_status = {"state": "error", "errors": errors}
+            shutdown_done.set()
             return
+        app.state.shutdown_status = {"state": "done", "errors": {}}
+        shutdown_done.set()
+        if not app.state.explicit_shutdown_requested:
+            _run_shutdown_hook_once()
+
+    def _begin_shutdown() -> bool:
+        if not app.state.shutdown_guard.begin_stopping():
+            return False
+        app.state.shutdown_status = {"state": "running", "errors": {}}
+        shutdown_done.clear()
         threading.Thread(target=_cleanup_and_stop, daemon=True).start()
+        return True
 
     app.state.shutdown_guard = ShutdownGuard(
         _begin_shutdown,
@@ -749,8 +775,24 @@ def create_app(fleet: FleetManager) -> FastAPI:
 
     @app.post("/api/shutdown")
     def shutdown() -> JSONResponse:
-        _begin_shutdown()
-        return ok({"stopping": True})
+        app.state.explicit_shutdown_requested = True
+        status = app.state.shutdown_status
+        if status["state"] == "error":
+            app.state.shutdown_guard.reset_for_retry()
+            app.state.explicit_shutdown_requested = True
+        if status["state"] != "running":
+            _begin_shutdown()
+        finished = shutdown_done.wait(timeout=30.0)
+        if not finished:
+            return err("device cleanup is still running", code="cleanup_pending")
+        status = app.state.shutdown_status
+        if status["state"] != "done":
+            errors = status.get("errors", {})
+            detail = "; ".join(f"{key}: {value}" for key, value in errors.items())
+            return err(detail or "device cleanup failed", code="cleanup_failed")
+
+        threading.Timer(0.2, _run_shutdown_hook_once).start()
+        return ok({"stopping": False, "cleaned": True})
 
     @app.get("/api/ping")
     def ping() -> JSONResponse:

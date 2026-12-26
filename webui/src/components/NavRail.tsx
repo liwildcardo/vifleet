@@ -117,7 +117,8 @@ export default function NavRail({
         setExiting(true);
         const hide = message.loading(t('exit_started'), 0);
         try {
-          await apiShutdown();
+          const result = await apiShutdown();
+          if (!result.cleaned) throw new Error('device cleanup was not confirmed');
           hide();
           stopEvents();
           message.success(t('exit_done'), 10);

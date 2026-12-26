@@ -35,6 +35,7 @@ LAUNCHER_NAME = "start.bat"
 STAGE_COPY_IGNORE = shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo")
 SMOKE = "import bpi_vif_manager.webapp.launcher"
 
+
 def _force_utf8_stdio() -> None:
     """Print Chinese path names on any locale.
 
@@ -120,6 +121,19 @@ def check_static_sync(static_dir: Path, dist_dir: Path) -> str | None:
         return f"missing {dist_index} (build the frontend first: cd webui && pnpm build)"
     if static_index.read_bytes() != dist_index.read_bytes():
         return "webapp/static differs from webui/dist (rebuild frontend, then re-copy)"
+    static_files = {
+        path.relative_to(static_dir): path for path in static_dir.rglob("*") if path.is_file()
+    }
+    dist_files = {
+        path.relative_to(dist_dir): path for path in dist_dir.rglob("*") if path.is_file()
+    }
+    if set(static_files) != set(dist_files):
+        missing = sorted(str(path) for path in set(dist_files) - set(static_files))
+        obsolete = sorted(str(path) for path in set(static_files) - set(dist_files))
+        return f"frontend asset set differs: missing={missing}, obsolete={obsolete}"
+    for relative_path in sorted(static_files):
+        if static_files[relative_path].read_bytes() != dist_files[relative_path].read_bytes():
+            return f"frontend asset content differs: {relative_path}"
     return None
 
 

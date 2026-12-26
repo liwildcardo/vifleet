@@ -18,6 +18,8 @@ from bpi_vif_manager.webapp.events import EventBus
 from bpi_vif_manager.webapp.jobs import JobManager
 from bpi_vif_manager.webapp.monitor import MonitorStore
 from bpi_vif_manager.webapp.report_model import ClientIdentity, ConfiguredInventory
+from bpi_vif_manager.webapp.session import SessionError
+from bpi_vif_manager.webapp.simulation import SimulationSshError
 from bpi_vif_manager.wireless_manager import WirelessManager
 from tests.test_web_simulation import FakeSsh
 from tests.web_fakes import FakeUbusClient, FakeWiredManager, FakeWirelessManager
@@ -214,6 +216,105 @@ def test_disconnect_accepts_unhashable_legacy_simulation(monkeypatch):
     assert s._retired_simulations == []
 
 
+def test_shutdown_waits_for_admitted_simulation_start_and_cancels_launch(monkeypatch):
+    s = make_connected(monkeypatch)
+    target_entered = threading.Event()
+    target_release = threading.Event()
+    shutdown_done = threading.Event()
+    start_errors: list[BaseException] = []
+
+    class TrackingSimulation:
+        running = False
+        active = False
+        start_calls = 0
+        stop_calls = 0
+
+        def start(self, *_args, **_kwargs):
+            self.start_calls += 1
+            self.running = True
+            self.active = True
+            return {"started": 1, "queued": 0, "skipped": 0}
+
+        def stop(self):
+            self.stop_calls += 1
+            self.running = False
+            self.active = False
+            return {"stopped": 1}
+
+    sim = TrackingSimulation()
+    s.simulations["wired"] = sim
+
+    def blocked_targets(*_args):
+        target_entered.set()
+        target_release.wait(timeout=2)
+        return [DownloadTarget(0, "wcl0", "10.0.0.2")]
+
+    monkeypatch.setattr(s, "sim_targets", blocked_targets)
+
+    def start():
+        try:
+            s.simulation_start("wired", "", 1.0, "all", urls=["https://a.test/file"])
+        except BaseException as error:
+            start_errors.append(error)
+
+    starter = threading.Thread(target=start)
+    shutdown = threading.Thread(target=lambda: (s.shutdown(), shutdown_done.set()))
+    starter.start()
+    assert target_entered.wait(timeout=1)
+    assert s.has_active_or_pending_simulation() is True
+    shutdown.start()
+    try:
+        assert not shutdown_done.wait(timeout=0.05), (
+            "cleanup concluded before startup admission finished"
+        )
+    finally:
+        target_release.set()
+        starter.join(timeout=2)
+        shutdown.join(timeout=2)
+
+    assert start_errors
+    assert sim.start_calls == 0
+    assert sim.running is False
+    assert sim.stop_calls == 0
+
+
+def test_failed_stop_remains_stoppable_and_blocks_replacement_start(monkeypatch):
+    s = make_connected(monkeypatch)
+    fake_ssh(monkeypatch)
+
+    class FailingSimulation:
+        client_type = "wired"
+        running = True
+        active = True
+        stop_error = True
+        stop_calls = 0
+
+        def stop(self):
+            self.stop_calls += 1
+            if self.stop_error:
+                raise SimulationSshError("remote stop failed")
+            self.running = False
+            self.active = False
+            return {"stopped": 1}
+
+    old = FailingSimulation()
+    s.simulations = {"wired": old}
+    s.disconnect()
+
+    with pytest.raises(SessionError, match="remote stop failed"):
+        s.simulation_stop("wired")
+
+    manager = FakeWirelessManager()
+    s._on_connected(manager, manager.get_radios(), "h", "root", "pw")
+    with pytest.raises(SessionError, match="remote stop failed"):
+        s.simulation_start("wired", "", 1.0, "all", urls=["https://a.test/file"])
+    assert s.simulations["wired"].running is False
+
+    old.stop_error = False
+    assert s.simulation_stop("wired") == {"stopped": 1}
+    assert old not in s._retired_simulations
+
+
 # ---------------------------------------------------------------------------
 # VIF creation: locks, limits, batch rhythm
 # ---------------------------------------------------------------------------
@@ -244,6 +345,60 @@ def test_scan_refused_while_vif_operation_is_in_progress(monkeypatch):
 
     assert job.state == "error"
     assert "Another VIF operation" in job.error["message"]
+
+
+def test_scan_serializes_with_entire_create_operation(monkeypatch, no_sleep):
+    s = make_connected(monkeypatch)
+    manager = s.manager
+    create_entered = threading.Event()
+    create_release = threading.Event()
+    scan_entered = threading.Event()
+    original_create = manager.create_vif
+
+    def blocked_create(config):
+        create_entered.set()
+        create_release.wait(timeout=2)
+        original_create(config)
+
+    def scan(_manager, _radio):
+        scan_entered.set()
+        return []
+
+    monkeypatch.setattr(manager, "create_vif", blocked_create)
+    monkeypatch.setattr(ops, "run_scan", scan)
+    create_job = s.create_vifs("radio0", "home", "aa:bb", "psk2", "test-secret", 1)
+    assert create_entered.wait(timeout=1)
+    scan_job = s.scan("radio0")
+    try:
+        assert not scan_entered.wait(timeout=0.05), "scan ran while VIF creation was active"
+    finally:
+        create_release.set()
+        wait_job(create_job)
+        wait_job(scan_job)
+
+    assert create_job.state == "done"
+    assert scan_job.state == "done"
+
+
+def test_scan_result_is_discarded_after_connection_generation_changes(monkeypatch):
+    s = make_connected(monkeypatch)
+    entered = threading.Event()
+    release = threading.Event()
+
+    def blocked_scan(_manager, _radio):
+        entered.set()
+        release.wait(timeout=2)
+        return []
+
+    monkeypatch.setattr(ops, "run_scan", blocked_scan)
+    job = s.scan("radio0")
+    assert entered.wait(timeout=1)
+    s.disconnect()
+    release.set()
+    wait_job(job)
+
+    assert job.state == "error"
+    assert "Not connected" in job.error["message"]
 
 
 def test_create_vifs_enforces_max_stas(monkeypatch):

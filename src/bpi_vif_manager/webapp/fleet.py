@@ -792,8 +792,10 @@ class FleetManager:
         self.stop_lifeline()
         with self._lock:
             sessions = list(self._sessions.values())
+        errors: dict[str, str] = {}
         for session in sessions:
             try:
                 session.shutdown()
-            except Exception:  # noqa: BLE001 - best-effort: one device must not block exit
-                pass
+            except Exception as error:  # noqa: BLE001 - report cleanup failure to explicit exit
+                errors[getattr(session, "device_id", "device")] = str(error)
+        return {"errors": errors}

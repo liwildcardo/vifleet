@@ -330,6 +330,28 @@ def test_delete_vifs_removes_every_index_and_restarts_once(wifi_reload_success):
     assert wifi_reload_success == ["wifi reload"]
 
 
+def test_delete_vifs_removes_every_compatibility_profile(wifi_reload_success):
+    client = MagicMock()
+    wm = WirelessManager(client)
+    wm._sta_profiles = {
+        index: VifConfig(
+            index=index,
+            radio_name="radio1",
+            ssid="home",
+            bssid="AA:BB:CC:DD:EE:01",
+            encryption="sae-mixed",
+            key="password",
+            macaddr=f"02:00:00:00:00:0{index}",
+            compat_frequency=5220,
+        )
+        for index in (1, 2, 3)
+    }
+
+    wm.delete_vifs([1, 2, 3])
+
+    assert wm._sta_profiles == {}
+
+
 def test_restart_interface_bounces_interface_via_ssh(monkeypatch):
     calls: list[tuple[str, str, str]] = []
 
@@ -542,6 +564,8 @@ def test_create_vif_reports_unconfirmed_reload_when_config_cannot_be_read(monkey
 
     with pytest.raises(RuntimeError, match="wireless restart did not complete"):
         wm.create_vif(_confirmation_config())
+    assert wm._pending_config_change is False
+    assert wm._wireless_apply_pending is False
 
 
 def test_create_vif_does_not_accept_stale_same_index_identity(monkeypatch):

@@ -86,6 +86,7 @@ export interface AppState {
   locks: Locks;
   poll: PollIntervals;
   captures: CaptureStatus[];
+  simulation_stop_errors?: Record<string, string>;
   language: 'en' | 'zh';
   /** Relative name of the default capture save dir (resolved against the tool folder). */
   default_save_dir?: string;

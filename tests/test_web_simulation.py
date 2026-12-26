@@ -600,6 +600,39 @@ def test_business_attempts_survive_next_run_and_restart(fake, tmp_path):
         store.close()
 
 
+def test_continuous_attempt_history_does_not_reuse_file_exit_code(fake, tmp_path):
+    store = MonitorStore(tmp_path / "monitor.sqlite")
+    sim, _ = _custom_session(
+        fake,
+        device_id="dev-continuous",
+        report_sink=lambda attempts: store.write_business_attempts(attempts),
+    )
+    try:
+        fake.poll_script = [poll_output({"wcl0": 0}, {})]
+        sim.start(
+            [DownloadTarget(0, "wcl0", "10.0.0.2", MAC_A)],
+            "",
+            1.0,
+            urls=["https://a.test/file"],
+        )
+        fake.poll_output = continuous_poll_output(
+            {"wcl0": 100},
+            {0: (sim._run_id, 1, 1, 0, 0, 1)},
+        )
+        sim._tick(now=101.0)
+        running = _attempt_rows(store)[0]
+        assert running["status"] == "running"
+        assert running["exit_code"] is None
+
+        sim.stop()
+        stopped = _attempt_rows(store)[0]
+        assert stopped["status"] == "stopped"
+        assert stopped["exit_code"] is None
+        assert stopped["finished_at"] is not None
+    finally:
+        store.close()
+
+
 def test_download_history_records_failure_stop_and_hostname_only(fake, tmp_path, monkeypatch):
     store = MonitorStore(tmp_path / "monitor.sqlite")
     url = "https://demo:token@example.com/file?secret=x"
@@ -821,4 +854,140 @@ def test_active_includes_start_and_stop_operations():
     finally:
         fake.start_release.set()
         fake.stop_release.set()
+        simulation_module.ssh_exec = original
+
+
+def test_stop_during_curl_probe_cancels_before_any_download_launch():
+    fake = BlockingFakeSsh()
+    original = simulation_module.ssh_exec
+    simulation_module.ssh_exec = fake
+    sim, _ = make_session(fake)
+    errors: list[BaseException] = []
+
+    def start() -> None:
+        try:
+            sim.start(
+                [DownloadTarget(1, "wcl1", "10.0.0.2")],
+                "",
+                1.0,
+                urls=["https://a.test/file"],
+            )
+        except BaseException as error:
+            errors.append(error)
+
+    try:
+        starter = threading.Thread(target=start)
+        starter.start()
+        assert fake.start_entered.wait(timeout=1)
+        stopper = threading.Thread(target=sim.stop)
+        stopper.start()
+        deadline = time.monotonic() + 1
+        while not sim._start_cancelled and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert sim._start_cancelled is True
+        fake.start_release.set()
+        starter.join(timeout=2)
+        stopper.join(timeout=2)
+        assert not any("--interface" in call for call in fake.calls)
+        assert sim.running is False
+        assert errors
+    finally:
+        fake.start_release.set()
+        fake.stop_release.set()
+        simulation_module.ssh_exec = original
+
+
+def test_stop_cancels_admitted_start_before_start_body():
+    fake = FakeSsh()
+    original = simulation_module.ssh_exec
+    simulation_module.ssh_exec = fake
+    sim, _ = make_session(fake)
+    start_entered = threading.Event()
+    start_release = threading.Event()
+    errors: list[BaseException] = []
+    original_start = sim._start
+
+    def gated_start(*args, **kwargs):
+        start_entered.set()
+        start_release.wait(timeout=2)
+        return original_start(*args, **kwargs)
+
+    sim._start = gated_start
+
+    def start() -> None:
+        try:
+            sim.start(
+                [DownloadTarget(1, "wcl1", "10.0.0.2")],
+                "",
+                1.0,
+                urls=["https://a.test/file"],
+            )
+        except BaseException as error:
+            errors.append(error)
+
+    try:
+        starter = threading.Thread(target=start)
+        starter.start()
+        assert start_entered.wait(timeout=1)
+        stopper = threading.Thread(target=sim.stop)
+        stopper.start()
+        deadline = time.monotonic() + 1
+        while not sim._start_cancelled and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert sim._start_cancelled is True
+        start_release.set()
+        starter.join(timeout=2)
+        stopper.join(timeout=2)
+        assert not any("--interface" in call for call in fake.calls)
+        assert sim.running is False
+        assert errors
+    finally:
+        start_release.set()
+        simulation_module.ssh_exec = original
+
+
+def test_stop_joins_old_poll_thread_before_replacement_start():
+    fake = FakeSsh()
+    original = simulation_module.ssh_exec
+    simulation_module.ssh_exec = fake
+    sim, _ = make_session(fake)
+
+    class GatedEvent(threading.Event):
+        def __init__(self) -> None:
+            super().__init__()
+            self.entered = threading.Event()
+            self.release = threading.Event()
+
+        def wait(self, timeout=None):
+            self.entered.set()
+            self.release.wait(timeout=2)
+            return super().wait(timeout=0)
+
+    gate = GatedEvent()
+    sim._wake = gate
+    sim.start([DownloadTarget(1, "wcl1", "10.0.0.2")], "https://a.test/file", 1.0)
+    old_thread = sim._thread
+    assert old_thread is not None
+    assert gate.entered.wait(timeout=1)
+    stop_done = threading.Event()
+    stopper = threading.Thread(target=lambda: (sim.stop(), stop_done.set()))
+    stopper.start()
+    try:
+        assert not stop_done.wait(timeout=0.05), "Stop returned while the old poll loop was gated"
+        gate.release.set()
+        stopper.join(timeout=2)
+        assert stop_done.is_set()
+        assert not old_thread.is_alive()
+        sim._wake = threading.Event()
+        sim.start(
+            [DownloadTarget(1, "wcl1", "10.0.0.2")],
+            "",
+            1.0,
+            urls=["https://b.test/file"],
+        )
+        assert sim._thread is not old_thread
+        assert not old_thread.is_alive()
+    finally:
+        gate.release.set()
+        stopper.join(timeout=2)
         simulation_module.ssh_exec = original
