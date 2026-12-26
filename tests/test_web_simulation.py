@@ -119,8 +119,7 @@ def make_session(fake: FakeSsh, log=None) -> tuple[SimulationSession, FakeEvents
 
 def bulk_wireless_targets() -> list[DownloadTarget]:
     return [
-        DownloadTarget(i, f"phy{i // 18}-sta{i % 18}", f"192.168.0.{100 + i}")
-        for i in range(36)
+        DownloadTarget(i, f"phy{i // 18}-sta{i % 18}", f"192.168.0.{100 + i}") for i in range(36)
     ]
 
 

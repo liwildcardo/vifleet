@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-import json
 import importlib.util
-from pathlib import Path
+import json
 import subprocess
-import tomllib
+from pathlib import Path
 
 import pytest
+import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -57,8 +57,8 @@ def test_release_notes_do_not_claim_automatic_dut_verdicts() -> None:
         "报告自动给出 DUT/客户端通过",
         "自动判定 DUT 通过失败",
         "DUT 自动判定报告",
-        ]:
-            assert false_claim not in notes
+    ]:
+        assert false_claim not in notes
 
 
 def test_release_workflow_runs_web_tests_before_build() -> None:
@@ -80,8 +80,8 @@ def test_release_workflow_web_commands_fail_independently() -> None:
 def test_release_workflow_normalizes_version_and_uses_release_notes() -> None:
     workflow = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
     assert "$tag = $env:TAG" in workflow
-    assert "$zip = \"dist\\bpi-vif-manager-$tag.zip\"" in workflow
-    assert "$notes = \"docs\\releases\\$tag.md\"" in workflow
+    assert '$zip = "dist\\bpi-vif-manager-$tag.zip"' in workflow
+    assert '$notes = "docs\\releases\\$tag.md"' in workflow
     assert "if (Test-Path $notes)" in workflow
     assert "gh release create $tag $zip --title $tag --notes-file $notes" in workflow
     assert "免安装使用：下载 zip 完整解压后双击 start.bat" in workflow
@@ -99,7 +99,10 @@ def test_release_workflow_validates_version_and_tag_source() -> None:
     assert 'python packaging/release_preflight.py versions --version "$env:VERSION"' in workflow
     assert "$tag = $env:TAG" in workflow
     assert 'git fetch --force origin "refs/tags/${tag}:refs/tags/${tag}"' in workflow
-    assert "python packaging/release_preflight.py tag --tag $tag --expected-sha $env:GITHUB_SHA" in workflow
+    assert (
+        "python packaging/release_preflight.py tag --tag $tag --expected-sha $env:GITHUB_SHA"
+        in workflow
+    )
     assert "--verify-tag --target $env:GITHUB_SHA" in workflow
     assert "$v = $env:TAG.TrimStart('v')" in workflow
 
@@ -129,7 +132,9 @@ def create_tagged_repo(tmp_path: Path) -> tuple[Path, str]:
     repo = tmp_path / "repo"
     repo.mkdir()
     subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
-    subprocess.run(["git", "config", "user.email", "release-test@example.invalid"], cwd=repo, check=True)
+    subprocess.run(
+        ["git", "config", "user.email", "release-test@example.invalid"], cwd=repo, check=True
+    )
     subprocess.run(["git", "config", "user.name", "Release Test"], cwd=repo, check=True)
     (repo / "file.txt").write_text("first", encoding="utf-8")
     subprocess.run(["git", "add", "file.txt"], cwd=repo, check=True)

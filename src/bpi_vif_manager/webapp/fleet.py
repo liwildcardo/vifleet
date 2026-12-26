@@ -348,9 +348,7 @@ class FleetManager:
             except SessionError:
                 raise
             except Exception as e:  # noqa: BLE001 - transport/login failure: same old text
-                raise SessionError(
-                    i18n.tr("connection_failed", self.language, error=e)
-                ) from e
+                raise SessionError(i18n.tr("connection_failed", self.language, error=e)) from e
             return {"radios": len(radios)}
 
         return self.jobs.submit("test_connection", _run)
@@ -389,9 +387,7 @@ class FleetManager:
             if device_id in self._removing:
                 # A removal owns the session and is about to clean it up: a
                 # concurrent disconnect would clear the managers mid-cleanup.
-                raise FleetError(
-                    i18n.tr("device_removal_in_progress", self.language, id=device_id)
-                )
+                raise FleetError(i18n.tr("device_removal_in_progress", self.language, id=device_id))
             session = self._sessions.get(device_id)
             self._manual_off.add(device_id)
             if session is not None and session.manager is not None:
@@ -432,9 +428,7 @@ class FleetManager:
             if device_id in self._removing:
                 # Reject a concurrent duplicate remove synchronously: one
                 # removal at a time owns the cleanup/delete sequence.
-                raise FleetError(
-                    i18n.tr("device_removal_in_progress", self.language, id=device_id)
-                )
+                raise FleetError(i18n.tr("device_removal_in_progress", self.language, id=device_id))
             # Mark synchronously (before the job thread starts) so a connect,
             # disconnect or second remove arriving immediately already sees it.
             self._removing.add(device_id)
@@ -615,9 +609,7 @@ class FleetManager:
             with self._lock:
                 attempts = self._reconnect_attempts.get(device_id, 0)
                 due_at = self._next_retry_at.get(device_id, 0.0)
-                eligible = (
-                    device_id in self._ever_connected or device_id in self._ever_online
-                )
+                eligible = device_id in self._ever_connected or device_id in self._ever_online
             if not eligible or attempts >= MAX_RECONNECT_ATTEMPTS or now < due_at:
                 continue
             if self._lifeline_stop.is_set():

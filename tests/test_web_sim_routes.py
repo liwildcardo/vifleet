@@ -330,9 +330,12 @@ def test_start_with_url_pool_uses_continuous_simulation(monkeypatch, tmp_path, c
     assert sim._urls == tuple(urls)
     launch = next(call for call in fake.calls if "--interface" in call)
     assert all(url in launch for url in urls)
-    assert client.get(f"{BASE}/simulation/status", params={"client_type": client_type}).json()[
-        "data"
-    ]["rows"][0]["completed_downloads"] == 0
+    assert (
+        client.get(f"{BASE}/simulation/status", params={"client_type": client_type}).json()["data"][
+            "rows"
+        ][0]["completed_downloads"]
+        == 0
+    )
 
 
 def test_start_rejects_empty_url_and_pool_without_launching(monkeypatch, tmp_path):

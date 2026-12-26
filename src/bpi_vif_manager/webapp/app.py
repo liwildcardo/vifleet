@@ -455,6 +455,7 @@ def create_app(fleet: FleetManager) -> FastAPI:
     def fleet_sim_start(body: FleetSimStartBody) -> JSONResponse:
         if not body.urls and not body.url.strip():
             return err(i18n.tr("sim_url_required", fleet.language), code="sim_url_required")
+
         # Fanout snapshots the explicit selection (or the legacy shared scope) before queuing.
         def _start() -> dict:
             job = fleet.fanout(

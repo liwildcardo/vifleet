@@ -380,9 +380,7 @@ class SimulationSession:
                 )
                 exit_code = getattr(result, "returncode", 0)
                 if exit_code not in (None, 0):
-                    raise SimulationSshError(
-                        f"download stop was not confirmed (exit {exit_code})"
-                    )
+                    raise SimulationSshError(f"download stop was not confirmed (exit {exit_code})")
             except SimulationSshError:
                 raise
             except Exception as error:
@@ -474,9 +472,7 @@ class SimulationSession:
     def _tick(self, now: float | None = None) -> None:
         supplied_now = now
         now = time.monotonic() if supplied_now is None else supplied_now
-        observed_at = (
-            float(self._wall_clock()) if supplied_now is None else float(supplied_now)
-        )
+        observed_at = float(self._wall_clock()) if supplied_now is None else float(supplied_now)
         with self._lock:
             if not self._running:
                 return
@@ -497,9 +493,7 @@ class SimulationSession:
             rx = parse_rx_bytes(rx_text, ifaces)
             codes = parse_statuses(status_text)
             summaries = (
-                parse_cycle_summaries(status_text, run_id=self._run_id)
-                if self._continuous
-                else {}
+                parse_cycle_summaries(status_text, run_id=self._run_id) if self._continuous else {}
             )
             elapsed = max(now - (self._prev_t if self._prev_t is not None else now), 1e-6)
             for row in self._rows.values():

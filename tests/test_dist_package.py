@@ -83,6 +83,14 @@ def test_readme_template_sections():
     assert ".exe" not in README_TEMPLATE
 
 
+def test_readme_template_describes_continuous_simulation_and_active_tab_close():
+    assert "随机下载" in README_TEMPLATE
+    assert "停止业务仿真" in README_TEMPLATE
+    assert "活动仿真" in README_TEMPLATE
+    assert "仿真运行期间" in README_TEMPLATE
+    assert "关闭浏览器标签页（确认浏览器弹出的确认框）同样会退出工具并清理" not in README_TEMPLATE
+
+
 def test_check_prereqs_ok_when_folder_is_complete(tmp_path):
     assert check_prereqs(_fake_project(tmp_path)) is None
 

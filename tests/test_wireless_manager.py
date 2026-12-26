@@ -285,9 +285,7 @@ def test_scan_rejects_invalid_responses_instead_of_returning_zero_aps(monkeypatc
 
 
 class TestCreateVif:
-    def test_create_vif_commits_and_restarts(
-        self, manager: WirelessManager, wifi_reload_success
-    ):
+    def test_create_vif_commits_and_restarts(self, manager: WirelessManager, wifi_reload_success):
         from bpi_vif_manager.models import VifConfig
 
         WmUbusHandler.received_calls.clear()
@@ -309,9 +307,7 @@ class TestCreateVif:
 
 
 class TestDeleteVif:
-    def test_delete_vif_commits_and_restarts(
-        self, manager: WirelessManager, wifi_reload_success
-    ):
+    def test_delete_vif_commits_and_restarts(self, manager: WirelessManager, wifi_reload_success):
         WmUbusHandler.received_calls.clear()
         manager.delete_vif(0)
         methods = [m for m, _ in WmUbusHandler.received_calls]
@@ -484,11 +480,7 @@ def _create_confirmation_client(
     def call(obj, method, _params=None):
         if (obj, method) != ("network.interface", "dump"):
             raise AssertionError(f"unexpected call: {obj}.{method}")
-        interfaces = (
-            [{"interface": "vif7_net", "device": "phy1-sta7"}]
-            if runtime_present
-            else []
-        )
+        interfaces = [{"interface": "vif7_net", "device": "phy1-sta7"}] if runtime_present else []
         return {"interface": interfaces}
 
     client.uci_get.side_effect = uci_get
@@ -964,9 +956,7 @@ def test_create_vif_rechecks_profile_after_ssh_disconnect(monkeypatch, first_att
 
     assert ssh.call_count == 3
     assert ssh.call_args_list[0].args[2] == "wifi reload"
-    assert all(
-        call.args[2] == "sh -s" and call.kwargs["script"] for call in ssh.call_args_list[1:]
-    )
+    assert all(call.args[2] == "sh -s" and call.kwargs["script"] for call in ssh.call_args_list[1:])
     client.uci_delete.assert_not_called()
 
 

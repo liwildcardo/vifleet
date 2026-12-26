@@ -1,7 +1,7 @@
 {
   "name": "bpi-vif-manager-webui",
   "private": true,
-  "version": "1.1.2",
+  "version": "1.2.0",
   "type": "module",
   "scripts": {
     "dev": "vite",

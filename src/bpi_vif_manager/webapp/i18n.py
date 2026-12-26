@@ -553,8 +553,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
             "requested {eligible}, already running {running}."
         ),
         "zh": (
-            "持续仿真每类客户端最多 {limit} 个；本次请求 {eligible} 个，"
-            "已有 {running} 个运行。"
+            "持续仿真每类客户端最多 {limit} 个；本次请求 {eligible} 个，已有 {running} 个运行。"
         ),
     },
     "sim_stop_unconfirmed": {
@@ -579,8 +578,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
     },
     "sim_ssh_unreachable": {
         "en": (
-            "Cannot reach the device over SSH (port 22). "
-            "Start the SSH service on the device first."
+            "Cannot reach the device over SSH (port 22). Start the SSH service on the device first."
         ),
         "zh": "无法通过 SSH 连接设备（22 端口不通），请先在设备上开启 SSH 服务。",
     },

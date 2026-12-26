@@ -422,7 +422,12 @@ def test_capture_worker_tracks_the_actual_channel_in_follow_mode(tmp_path):
     path = tmp_path / "capture.pcap"
     stats = []
     run = CaptureRun(
-        manager, "mon1", "phy1", 36, "HT20", str(path),
+        manager,
+        "mon1",
+        "phy1",
+        36,
+        "HT20",
+        str(path),
         lambda *args, **kwargs: None,
         lambda *_: stats.append((run.channel, run.bandwidth)),
         lambda _: None,

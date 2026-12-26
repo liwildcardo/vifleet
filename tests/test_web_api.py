@@ -137,15 +137,17 @@ def test_create_vifs_applies_compatibility_only_when_requested(
     session = client.session_under_test
     manager = FakeWirelessManager()
     manager.iface_statuses = {
-        f"vif{index}_net": {"up": True, "ip": f"192.168.1.{index + 2}"}
-        for index in range(2)
+        f"vif{index}_net": {"up": True, "ip": f"192.168.1.{index + 2}"} for index in range(2)
     }
     monkeypatch.setattr(manager, "supports_runtime_sta_profile", lambda: False, raising=False)
     session._on_connected(manager, manager.get_radios(), "h", "root", "pw")
     assert client.get(f"{BASE}/state").json()["data"]["vif_compat_selection"] is True
     payload = {
-        "radio_name": "radio1", "ssid": "MixMesh", "bssid": "02:aa:bb:cc:dd:ee",
-        "encryption": encryption, "key": key,
+        "radio_name": "radio1",
+        "ssid": "MixMesh",
+        "bssid": "02:aa:bb:cc:dd:ee",
+        "encryption": encryption,
+        "key": key,
     }
 
     def create(data):
@@ -168,10 +170,18 @@ def test_create_vifs_rejects_invalid_psk_before_starting_batch(monkeypatch, tmp_
     monkeypatch.setattr(manager, "supports_runtime_sta_profile", lambda: False, raising=False)
     session._on_connected(manager, manager.get_radios(), "h", "root", "pw")
 
-    body = client.post(f"{BASE}/vifs", json={
-        "radio_name": "radio1", "ssid": "MixMesh", "bssid": "02:aa:bb:cc:dd:ee",
-        "encryption": "sae-mixed", "key": key, "count": 10, "compat_frequency": 5220,
-    }).json()
+    body = client.post(
+        f"{BASE}/vifs",
+        json={
+            "radio_name": "radio1",
+            "ssid": "MixMesh",
+            "bssid": "02:aa:bb:cc:dd:ee",
+            "encryption": "sae-mixed",
+            "key": key,
+            "count": 10,
+            "compat_frequency": 5220,
+        },
+    ).json()
 
     assert body["ok"] is False
     assert body["error"]["code"] == "invalid_vif_psk"

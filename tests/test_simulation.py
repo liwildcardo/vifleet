@@ -39,11 +39,7 @@ def fake_curl_env(log: Path) -> dict[str, str]:
 
 
 def with_fake_curl(cmd: str, exit_code: int) -> str:
-    return (
-        "curl() { printf '%s\\n' \"$*\" >> \"$SIM_CURL_LOG\"; return "
-        f"{exit_code}; }}\n"
-        + cmd
-    )
+    return f'curl() {{ printf \'%s\\n\' "$*" >> "$SIM_CURL_LOG"; return {exit_code}; }}\n' + cmd
 
 
 def test_rate_limit_arg_converts_mbps():

@@ -32,6 +32,7 @@ def _is_uci_not_found(error: BaseException) -> bool:
         "not found" in str(error).lower()
     )
 
+
 # Policy-routing table base: VIF N uses table/priority/metric _TABLE_BASE + N
 # (virtual wired clients use 1000 + N; the two ranges never collide).
 _TABLE_BASE = 2000
@@ -287,9 +288,7 @@ class WirelessManager:
             self._client.call("rc", "init", {"name": "wireless", "action": "restart"})
             return True
         except Exception as error:
-            _logger.warning(
-                "wireless init fallback failed on %s: %s", self._client.host, error
-            )
+            _logger.warning("wireless init fallback failed on %s: %s", self._client.host, error)
             return False
 
     def supports_runtime_sta_profile(self) -> bool:
@@ -464,8 +463,7 @@ class WirelessManager:
             if isinstance(entry, dict) and str(entry.get(".name", key)) in section_names
         ]
         if not all(
-            any(self._vif_config_matches(cfg, entry) for entry in entries)
-            for cfg in configs
+            any(self._vif_config_matches(cfg, entry) for entry in entries) for cfg in configs
         ):
             return False
 
@@ -474,8 +472,7 @@ class WirelessManager:
         except Exception:
             netdevs = {}
         runtime_present = all(
-            cfg.index in netdevs
-            and self._netdev_mac_matches(netdevs[cfg.index], cfg.macaddr)
+            cfg.index in netdevs and self._netdev_mac_matches(netdevs[cfg.index], cfg.macaddr)
             for cfg in configs
         )
         if runtime_present:

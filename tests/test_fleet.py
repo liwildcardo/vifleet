@@ -787,9 +787,7 @@ def test_remove_device_publishes_scope_and_fleet_and_drops_session(world):
     wait_done(job)
     assert wait_for(
         lambda: any(
-            e.get("type") == "job"
-            and e.get("job_id") == job.id
-            and e.get("state") == "done"
+            e.get("type") == "job" and e.get("job_id") == job.id and e.get("state") == "done"
             for e in world.published
         )
     )
@@ -818,9 +816,7 @@ def test_remove_device_cleanup_failure_keeps_scope_and_session(world):
     wait_done(job)
     assert wait_for(
         lambda: any(
-            e.get("type") == "job"
-            and e.get("job_id") == job.id
-            and e.get("state") == "error"
+            e.get("type") == "job" and e.get("job_id") == job.id and e.get("state") == "error"
             for e in world.published
         )
     )
@@ -1285,9 +1281,7 @@ def test_start_lifeline_ticks_in_daemon_thread_and_stops(world, monkeypatch):
     assert ticked.wait(2.0), "lifeline thread never ran a tick"
     fleet.start_lifeline()  # idempotent while the loop is alive
     fleet.stop_lifeline()
-    assert not any(
-        t.name == "fleet-lifeline" and t.is_alive() for t in threading.enumerate()
-    )
+    assert not any(t.name == "fleet-lifeline" and t.is_alive() for t in threading.enumerate())
     count = len(calls)
     time.sleep(0.05)
     assert len(calls) == count
@@ -1303,9 +1297,7 @@ def test_shutdown_all_stops_lifeline_and_shuts_down_every_session(world, monkeyp
     fake_b = fleet.session(world.b)
     fleet.shutdown_all()
     assert world.fake_a.shutdown_called and fake_b.shutdown_called
-    assert not any(
-        t.name == "fleet-lifeline" and t.is_alive() for t in threading.enumerate()
-    )
+    assert not any(t.name == "fleet-lifeline" and t.is_alive() for t in threading.enumerate())
 
 
 def test_lifeline_tick_after_shutdown_does_not_reconnect(world):

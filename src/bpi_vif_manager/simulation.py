@@ -230,19 +230,19 @@ def build_continuous_start_command(
             '  local sim_curl_pid_file="$4" sim_run_id="$5" sim_running_file="$6"',
             "  local sim_curl_pid= sim_cycles=0 sim_successes=0 sim_failures=0",
             "  local sim_last_code=-1 sim_last_idx=0 sim_round=0",
-            '  local sim_seed sim_random sim_choice sim_url sim_code',
-            '  local sim_state_run sim_state_index sim_state_path',
+            "  local sim_seed sim_random sim_choice sim_url sim_code",
+            "  local sim_state_run sim_state_index sim_state_path",
             '  trap \'if [ -n "$sim_curl_pid" ]; then kill "$sim_curl_pid" 2>/dev/null; fi; '
             "exit 0' TERM INT",
             "  trap '' HUP",
             '  : > "$sim_curl_pid_file"',
-            '  sim_seed=$(( ( $(date +%s 2>/dev/null || echo 1) + $$ + sim_index * 17 ) % 65537 ))',
+            "  sim_seed=$(( ( $(date +%s 2>/dev/null || echo 1) + $$ + sim_index * 17 ) % 65537 ))",
             '  sim_state_run="$sim_run_id"; sim_state_index="$sim_index"; '
             'sim_state_path="$sim_status_file"',
             '  sim_write_state "$sim_state_run" "$sim_state_index" "$sim_state_path" 0 0 0 -1 0',
             '  while [ "$(cat "$sim_running_file" 2>/dev/null)" = "$sim_run_id" ]; do',
-            '    sim_round=$((sim_round + 1))',
-            '    sim_seed=$(( (sim_seed * 75 + 74 + sim_round) % 65537 ))',
+            "    sim_round=$((sim_round + 1))",
+            "    sim_seed=$(( (sim_seed * 75 + 74 + sim_round) % 65537 ))",
             "    sim_random=$(od -An -N2 -tu2 /dev/urandom 2>/dev/null)",
             "    case \"$sim_random\" in ''|*[!0-9]*) sim_random=$sim_seed ;; esac",
             "    sim_choice=$((sim_random % sim_url_count + 1))",
@@ -254,7 +254,7 @@ def build_continuous_start_command(
             '    sim_write_state "$sim_run_id" "$sim_index" "$sim_status_file" "$sim_cycles" '
             '"$sim_successes" "$sim_failures" "$sim_last_code" "$sim_last_idx"',
             f'    curl -k -L --fail -A {q(USER_AGENT)} --interface "$sim_ip" '
-            '--connect-timeout 15 --speed-limit 1 --speed-time 30 '
+            "--connect-timeout 15 --speed-limit 1 --speed-time 30 "
             f'--limit-rate {q(rate_arg)} -o /dev/null "$sim_url" >/dev/null 2>&1 &',
             "    sim_curl_pid=$!",
             '    printf \'%s\\n\' "$sim_curl_pid" > "$sim_curl_pid_file"',
@@ -264,7 +264,7 @@ def build_continuous_start_command(
             '    : > "$sim_curl_pid_file"',
             "    sim_cycles=$((sim_cycles + 1))",
             '    if [ "$sim_code" -eq 0 ]; then sim_successes=$((sim_successes + 1)); '
-            'else sim_failures=$((sim_failures + 1)); fi',
+            "else sim_failures=$((sim_failures + 1)); fi",
             "    sim_last_code=$sim_code",
             '    sim_write_state "$sim_run_id" "$sim_index" "$sim_status_file" "$sim_cycles" '
             '"$sim_successes" "$sim_failures" "$sim_last_code" "$sim_last_idx"',
@@ -322,9 +322,7 @@ def parse_statuses(status_text: str) -> dict[int, int]:
     return out
 
 
-_CYCLE_RE = re.compile(
-    r"^([A-Za-z0-9_-]+):(\d+):(\d+):(\d+):(\d+):(-?\d+):(\d+)$"
-)
+_CYCLE_RE = re.compile(r"^([A-Za-z0-9_-]+):(\d+):(\d+):(\d+):(\d+):(-?\d+):(\d+)$")
 
 
 def parse_cycle_summaries(

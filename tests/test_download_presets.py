@@ -80,9 +80,7 @@ def test_static_bundle_matches_catalog():
 
 def test_simulation_uses_verified_random_preset_pool():
     """Every UI start must use the complete audited pool, never one manual URL."""
-    tab = (ROOT / "webui" / "src" / "components" / "SimulationTab.tsx").read_text(
-        encoding="utf-8"
-    )
+    tab = (ROOT / "webui" / "src" / "components" / "SimulationTab.tsx").read_text(encoding="utf-8")
     helper = (ROOT / "webui" / "src" / "simulation-config.ts").read_text(encoding="utf-8")
     assert "buildPresetSimulationConfig" in tab
     assert "presetDownloadUrls" in helper
