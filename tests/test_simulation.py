@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+import bpi_vif_manager.simulation as simulation_module
 from bpi_vif_manager.simulation import (
     POLL_SEP,
     DownloadTarget,
@@ -23,6 +24,26 @@ from bpi_vif_manager.simulation import (
 )
 
 BASH = Path(r"C:\Program Files\Git\bin\bash.exe")
+
+
+def posix_path(path: Path) -> str:
+    resolved = str(path.resolve()).replace("\\", "/")
+    return f"/{resolved[0].lower()}{resolved[2:]}"
+
+
+def fake_curl_env(log: Path) -> dict[str, str]:
+    return {
+        **os.environ,
+        "SIM_CURL_LOG": posix_path(log),
+    }
+
+
+def with_fake_curl(cmd: str, exit_code: int) -> str:
+    return (
+        "curl() { printf '%s\\n' \"$*\" >> \"$SIM_CURL_LOG\"; return "
+        f"{exit_code}; }}\n"
+        + cmd
+    )
 
 
 def test_rate_limit_arg_converts_mbps():
@@ -239,3 +260,167 @@ def test_build_stop_and_poll_commands():
     assert "wcl3" in poll and "wcl4" in poll
     assert shlex.quote("/tmp/status") in poll
     assert POLL_SEP in poll
+
+
+def test_build_poll_command_reads_per_client_continuous_summaries():
+    poll = build_poll_command("/tmp/sim status", ["wcl3"])
+    assert f"{shlex.quote('/tmp/sim status')}.[0-9]*" in poll
+
+
+def test_normalize_download_urls_validates_and_deduplicates_pool():
+    assert simulation_module.normalize_download_urls(
+        ["https://a.test/f", "https://b.test/g", "https://a.test/f"]
+    ) == ("https://a.test/f", "https://b.test/g")
+    with pytest.raises(ValueError):
+        simulation_module.normalize_download_urls([])
+    with pytest.raises(ValueError):
+        simulation_module.normalize_download_urls("file:///tmp/not-network")
+    with pytest.raises(ValueError):
+        simulation_module.normalize_download_urls(["https://a.test/ok", "not-a-url"])
+
+
+def test_continuous_command_quotes_url_pool_and_paths():
+    evil_url = "http://x/'; rm -rf /; '"
+    status_path = "/tmp/sim status"
+    pid_path = "/tmp/sim pids"
+    cmd = simulation_module.build_continuous_start_command(
+        [DownloadTarget(1, "wcl1", "192.168.10.2")],
+        [evil_url, "https://b.test/file"],
+        "128K",
+        status_path,
+        pid_path,
+        run_id="run-a",
+    )
+    assert shlex.quote(evil_url) in cmd
+    assert shlex.quote(status_path) in cmd
+    assert shlex.quote(pid_path) in cmd
+    masked = cmd
+    for value in (evil_url, status_path, pid_path):
+        masked = masked.replace(shlex.quote(value), "<Q>")
+    assert "rm -rf" not in masked
+    assert "--fail" in cmd
+    assert "while" in cmd
+
+
+@pytest.mark.skipif(not BASH.exists(), reason="git-bash not installed")
+def test_continuous_command_downloads_distinct_random_urls_until_stopped(tmp_path):
+    log = tmp_path / "curl.log"
+    status = tmp_path / "status"
+    pids = tmp_path / "pids"
+    urls = ["https://a.test/file-a", "https://b.test/file-b", "https://c.test/file-c"]
+    cmd = simulation_module.build_continuous_start_command(
+        [DownloadTarget(1, "wcl1", "10.0.0.2")],
+        urls,
+        "128K",
+        posix_path(status),
+        posix_path(pids),
+        run_id="run-a",
+    )
+    env = fake_curl_env(log)
+    run = subprocess.run(
+        [str(BASH), "--noprofile", "--norc", "-c", with_fake_curl(cmd, 0)],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        env=env,
+    )
+    assert run.returncode == 0, run.stderr
+    try:
+        deadline = time.monotonic() + 5
+        calls: list[str] = []
+        summaries = {}
+        while time.monotonic() < deadline:
+            calls = log.read_text().splitlines() if log.exists() else []
+            if Path(str(status) + ".1").exists():
+                try:
+                    summaries = simulation_module.parse_cycle_summaries(
+                        Path(str(status) + ".1").read_text(), run_id="run-a"
+                    )
+                except PermissionError:
+                    pass  # Windows can briefly lock the file while the shell renames it.
+            if len(calls) >= 6 and summaries.get(1) is not None and summaries[1].successes >= 6:
+                break
+            time.sleep(0.02)
+        assert len(calls) >= 6
+        selected = [next(url for url in urls if url in call) for call in calls[:6]]
+        assert all(current != previous for previous, current in zip(selected, selected[1:]))
+        assert summaries[1].successes >= 6
+        assert summaries[1].failures == 0
+
+        stop = simulation_module.build_stop_command(posix_path(pids))
+        stopped = subprocess.run(
+            [str(BASH), "--noprofile", "--norc", "-c", stop],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            env=env,
+        )
+        assert stopped.returncode == 0, stopped.stderr
+        count_after_stop = len(log.read_text().splitlines())
+        time.sleep(0.2)
+        assert len(log.read_text().splitlines()) == count_after_stop
+        assert not Path(str(pids) + ".running").exists()
+    finally:
+        subprocess.run(
+            [
+                str(BASH),
+                "--noprofile",
+                "--norc",
+                "-c",
+                simulation_module.build_stop_command(posix_path(pids)),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            env=env,
+        )
+
+
+@pytest.mark.skipif(not BASH.exists(), reason="git-bash not installed")
+def test_continuous_command_retries_failed_downloads_without_finishing(tmp_path):
+    log = tmp_path / "curl.log"
+    status = tmp_path / "status"
+    pids = tmp_path / "pids"
+    urls = ["https://a.test/file-a", "https://b.test/file-b"]
+    cmd = simulation_module.build_continuous_start_command(
+        [DownloadTarget(1, "wcl1", "10.0.0.2")],
+        urls,
+        "128K",
+        posix_path(status),
+        posix_path(pids),
+        run_id="run-b",
+    )
+    env = fake_curl_env(log)
+    run = subprocess.run(
+        [str(BASH), "--noprofile", "--norc", "-c", with_fake_curl(cmd, 22)],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        env=env,
+    )
+    assert run.returncode == 0, run.stderr
+    try:
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if log.exists() and len(log.read_text().splitlines()) >= 2:
+                break
+            time.sleep(0.05)
+        summaries = simulation_module.parse_cycle_summaries(
+            Path(str(status) + ".1").read_text(), run_id="run-b"
+        )
+        assert summaries[1].failures >= 2
+        assert summaries[1].successes == 0
+    finally:
+        subprocess.run(
+            [
+                str(BASH),
+                "--noprofile",
+                "--norc",
+                "-c",
+                simulation_module.build_stop_command(posix_path(pids)),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            env=env,
+        )
