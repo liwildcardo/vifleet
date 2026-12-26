@@ -213,9 +213,7 @@ def test_monitor_config_interval_floor_of_one(api, interval, expected):
 @pytest.mark.parametrize("literal", ["NaN", "Infinity", "-Infinity"])
 def test_monitor_config_rejects_non_finite_interval(api, literal):
     content = (
-        '{"interval_s": '
-        + literal
-        + ', "targets": {"dut": "", "wan": "223.5.5.5", '
+        '{"interval_s": ' + literal + ', "targets": {"dut": "", "wan": "223.5.5.5", '
         '"dns": "www.baidu.com", "http_url": ""}}'
     )
     response = api.client.post(
@@ -315,10 +313,7 @@ def test_monitor_samples_endpoint_returns_inserted_rows(api):
             _sample(api.device_b, t0, device_host="10.0.0.2", device_name="router-b"),
         ]
     )
-    query = (
-        f"/api/monitor/samples?devices={api.device_a}"
-        f"&from={t0 - 10}&to={t0 + 100}&bucket=5"
-    )
+    query = f"/api/monitor/samples?devices={api.device_a}&from={t0 - 10}&to={t0 + 100}&bucket=5"
     body = api.client.get(query).json()
     assert set(body) == {"ok", "data"} and body["ok"] is True
     rows = body["data"]
@@ -409,9 +404,7 @@ def test_monitor_samples_defaults_to_last_300_seconds(api):
         f"/api/monitor/samples?devices={api.device_a}&from={now - 2000}&to={now}"
     ).json()
     assert wider["ok"] is True
-    assert [row["ts"] for row in wider["data"]] == pytest.approx(
-        [old_ts, recent_ts], abs=1e-6
-    )
+    assert [row["ts"] for row in wider["data"]] == pytest.approx([old_ts, recent_ts], abs=1e-6)
 
 
 @pytest.mark.parametrize(
@@ -438,9 +431,7 @@ def test_monitor_samples_rejects_non_finite_from_to_bucket(api, query):
         return real_query(*args, **kwargs)
 
     api.monitor_store.query = spy  # type: ignore[method-assign]
-    body = api.client.get(
-        f"/api/monitor/samples?devices={api.device_a}&{query}"
-    ).json()
+    body = api.client.get(f"/api/monitor/samples?devices={api.device_a}&{query}").json()
     assert body == {
         "ok": False,
         "error": {
@@ -456,15 +447,9 @@ def test_monitor_samples_caps_oversized_results(api, monkeypatch):
     monkeypatch.setattr(app_module, "MONITOR_SAMPLES_MAX_ROWS", 5)
     t0 = time.time() - 100.0
     api.monitor_store.insert(
-        [
-            _sample(api.device_a, t0 + i * 5.0, index=i, iface=f"phy1-sta{i}")
-            for i in range(12)
-        ]
+        [_sample(api.device_a, t0 + i * 5.0, index=i, iface=f"phy1-sta{i}") for i in range(12)]
     )
-    base = (
-        f"/api/monitor/samples?devices={api.device_a}"
-        f"&from={t0 - 60.0}&to={t0 + 200.0}&bucket=5"
-    )
+    base = f"/api/monitor/samples?devices={api.device_a}&from={t0 - 60.0}&to={t0 + 200.0}&bucket=5"
 
     body = api.client.get(base).json()
     assert body["ok"] is True
@@ -472,9 +457,7 @@ def test_monitor_samples_caps_oversized_results(api, monkeypatch):
     assert len(rows) == 5
     # Most recent rows are kept, returned in ascending time order.
     assert [row["index"] for row in rows] == [7, 8, 9, 10, 11]
-    assert [row["ts"] for row in rows] == pytest.approx(
-        [t0 + i * 5.0 for i in (7, 8, 9, 10, 11)]
-    )
+    assert [row["ts"] for row in rows] == pytest.approx([t0 + i * 5.0 for i in (7, 8, 9, 10, 11)])
 
     # An explicit limit may ask for fewer...
     smaller = api.client.get(f"{base}&limit=3").json()
@@ -607,9 +590,7 @@ def test_shutdown_endpoint_stops_sampler(api):
         body = api.client.post("/api/shutdown").json()
         assert body == {"ok": True, "data": {"stopping": False, "cleaned": True}}
         assert _wait_for(lambda: not api.sampler.is_alive(), timeout=3.0)
-        assert _wait_for(
-            lambda: api.client.get("/api/ping").json()["data"]["stopping"] is True
-        )
+        assert _wait_for(lambda: api.client.get("/api/ping").json()["data"]["stopping"] is True)
     finally:
         api.sampler.stop()
         api.sampler.join(timeout=2.0)
