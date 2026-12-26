@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import os
+import shlex
 import subprocess
+import time
+from pathlib import Path
 
 import pytest
 
+import bpi_vif_manager.ssh_utils as ssh_utils_module
 import bpi_vif_manager.webapp.simulation as simulation_module
 from bpi_vif_manager.simulation import POLL_SEP, DownloadTarget
 from bpi_vif_manager.webapp.monitor import MonitorStore
@@ -15,6 +20,8 @@ from bpi_vif_manager.webapp.simulation import (
     SimulationSession,
     SimulationToolError,
 )
+
+BASH = Path(r"C:\Program Files\Git\bin\bash.exe")
 
 
 def cp(code: int = 0, out: str = "") -> subprocess.CompletedProcess:
@@ -26,22 +33,33 @@ class FakeSsh:
 
     def __init__(self) -> None:
         self.calls: list[str] = []
+        self.exec_calls: list[tuple[str, str | None, float]] = []
         self.probe_ok = True
         self.probe_rc: int | None = None  # explicit override (e.g. 255 = ssh down)
         self.poll_output = ""
         self.poll_script: list[str] = []
         self.fail_launch = False
 
-    def __call__(self, host: str, username: str, cmd: str, timeout: int = 15):
-        self.calls.append(cmd)
-        if cmd.startswith("command -v"):
+    def __call__(
+        self,
+        host: str,
+        username: str,
+        cmd: str,
+        timeout: float = 15,
+        *,
+        script: str | None = None,
+    ):
+        self.exec_calls.append((cmd, script, float(timeout)))
+        executed = script if script is not None else cmd
+        self.calls.append(executed)
+        if executed.startswith("command -v"):
             if self.probe_rc is not None:
                 return cp(self.probe_rc)
             return cp(0, "/usr/bin/curl\n") if self.probe_ok else cp(127)
-        if "/proc/net/dev" in cmd:
+        if "/proc/net/dev" in executed:
             out = self.poll_script.pop(0) if self.poll_script else self.poll_output
             return cp(0, out)
-        if self.fail_launch and "--interface" in cmd:
+        if self.fail_launch and "--interface" in executed:
             raise RuntimeError("ssh down")
         return cp(0)
 
@@ -80,6 +98,13 @@ def make_session(fake: FakeSsh, log=None) -> tuple[SimulationSession, FakeEvents
         log=log,  # type: ignore[arg-type]
     )
     return sim, events
+
+
+def bulk_wireless_targets() -> list[DownloadTarget]:
+    return [
+        DownloadTarget(i, f"phy{i // 18}-sta{i % 18}", f"192.168.0.{100 + i}")
+        for i in range(36)
+    ]
 
 
 def test_start_skips_targets_without_ip(fake):
@@ -159,6 +184,158 @@ def test_queue_overflow_starts_in_chunks(fake):
     sim._tick(now=100.0)
     refills = [c for c in fake.calls if "--interface" in c][1:]
     assert sum(c.count("--interface") for c in refills) == 5
+
+
+def test_bulk_launch_sends_long_script_over_stdin(fake):
+    """Large initial and refill scripts must stay out of Dropbear's exec string."""
+    sim, _ = _custom_session(
+        fake,
+        status_path="/tmp/bpi-sim-wireless-status",
+        pid_path="/tmp/bpi-sim-wireless-pids",
+        client_type="wireless",
+    )
+    targets = bulk_wireless_targets()
+
+    result = sim.start(targets, "https://example.test/file", 1.0)
+
+    assert result == {"started": 36, "queued": 0, "skipped": 0}
+    launch = next(call for call in fake.exec_calls if "--interface" in (call[1] or call[0]))
+    exec_command, script, timeout = launch
+    assert exec_command == "sh -s"
+    assert script is not None
+    assert timeout == 15
+    assert len(script.encode("utf-8")) > 9000
+    assert script.count("--interface") == 36
+    assert all(f"--interface {target.ip}" in script for target in targets)
+    assert ": > /tmp/bpi-sim-wireless-status" in script
+    assert ": > /tmp/bpi-sim-wireless-pids" in script
+
+    refill = DownloadTarget(36, "phy2-sta0", "192.168.0.136")
+    sim._launch([refill], reset=False)
+    exec_command, script, timeout = fake.exec_calls[-1]
+    assert exec_command == "sh -s"
+    assert script is not None
+    assert timeout == 15
+    assert "--interface 192.168.0.136" in script
+    assert ": > /tmp/bpi-sim-wireless-status" not in script
+    assert ": > /tmp/bpi-sim-wireless-pids" not in script
+    sim.stop()
+
+
+@pytest.mark.skipif(not BASH.exists(), reason="git-bash not installed")
+def test_bulk_launch_runs_through_dropbear_limit_and_shell(monkeypatch, tmp_path):
+    """A 9 KB exec limit must not prevent a real shell from starting 36 downloads."""
+    shim = tmp_path / "fakebin"
+    shim.mkdir()
+    curl = shim / "curl"
+    curl.write_text("#!/bin/sh\nsleep 0.2\nexit 0\n", encoding="utf-8")
+    curl.chmod(0o755)
+
+    def posix_path(path: Path) -> str:
+        resolved = str(path.resolve()).replace("\\", "/")
+        return f"/{resolved[0].lower()}{resolved[2:]}"
+
+    shim_posix = posix_path(shim)
+    bash_env = tmp_path / "bash-env.sh"
+    bash_env.write_text(
+        f"PATH={shlex.quote(shim_posix)}:/usr/bin:/bin\nexport PATH\n",
+        encoding="utf-8",
+    )
+    env = {
+        **os.environ,
+        "PATH": f"{shim_posix}:/usr/bin:/bin",
+        "BASH_ENV": posix_path(bash_env),
+        "TMP": str(tmp_path),
+        "TEMP": str(tmp_path),
+    }
+    status = tmp_path / "wireless-status"
+    pids = tmp_path / "wireless-pids"
+    targets = bulk_wireless_targets()
+
+    # This fixture guard proves the regression exercises an oversized command.
+    oversized_script = simulation_module.build_start_command(
+        targets,
+        "https://example.test/file",
+        "128K",
+        posix_path(status),
+        posix_path(pids),
+    )
+    assert len(oversized_script.encode("utf-8")) > 9000
+
+    real_subprocess_run = subprocess.run
+    remote_execs: list[str] = []
+    stdin_scripts: list[str] = []
+
+    def local_ssh_run(argv, **kwargs):
+        exec_command = argv[-1]
+        remote_execs.append(exec_command)
+        if len(exec_command.encode("utf-8")) > 9000:
+            # Model Dropbear rejecting an oversized exec request. Raising the
+            # same exception makes the current application failure deterministic.
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+        payload = kwargs.get("input")
+        if payload is None:
+            payload = (exec_command + "\n").encode("utf-8")
+        elif isinstance(payload, str):
+            payload = payload.encode("utf-8")
+        else:
+            payload = bytes(payload)
+        if "input" in kwargs:
+            stdin_scripts.append(payload.decode("utf-8"))
+        completed = real_subprocess_run(
+            [str(BASH), "--noprofile", "--norc", "-s"],
+            input=payload,
+            capture_output=True,
+            timeout=min(kwargs["timeout"], 10),
+            env=env,
+        )
+        stdout = completed.stdout
+        stderr = completed.stderr
+        if kwargs.get("text"):
+            stdout = stdout.decode("utf-8", errors="replace")
+            stderr = stderr.decode("utf-8", errors="replace")
+        return subprocess.CompletedProcess(
+            argv,
+            completed.returncode,
+            stdout,
+            stderr,
+        )
+
+    monkeypatch.setattr(ssh_utils_module.subprocess, "run", local_ssh_run)
+    sim, _ = _custom_session(
+        None,  # type: ignore[arg-type]
+        status_path=posix_path(status),
+        pid_path=posix_path(pids),
+        client_type="wireless",
+    )
+    try:
+        started = time.monotonic()
+        result = sim.start(targets, "https://example.test/file", 1.0)
+        assert time.monotonic() - started < 10
+        assert result == {"started": 36, "queued": 0, "skipped": 0}
+        assert len(remote_execs) == 3
+        assert remote_execs[0] == "command -v curl"
+        assert remote_execs[-1] == "sh -s"
+        assert len(stdin_scripts) == 1
+        assert len(stdin_scripts[0].encode("utf-8")) > 9000
+
+        expected_statuses = {i: 0 for i in range(36)}
+        deadline = time.monotonic() + 5
+        statuses = {}
+        while time.monotonic() < deadline:
+            statuses = simulation_module.parse_statuses(
+                status.read_text(encoding="utf-8") if status.exists() else ""
+            )
+            if statuses == expected_statuses:
+                break
+            time.sleep(0.05)
+        assert statuses == expected_statuses
+        assert len(pids.read_text(encoding="utf-8").splitlines()) == 36
+    finally:
+        if sim.running:
+            sim.stop()
+        if sim._thread is not None:
+            sim._thread.join(timeout=2)
 
 
 def test_speed_computed_from_byte_delta(fake):

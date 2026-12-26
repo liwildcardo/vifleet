@@ -325,7 +325,7 @@ class SimulationSession:
         cmd = build_start_command(
             chunk, self._url, self._rate_arg, self._status_path, self._pid_path, reset=reset
         )
-        result = ssh_exec(self.host, self.username, cmd, timeout=15)
+        result = ssh_exec(self.host, self.username, "sh -s", timeout=15, script=cmd + "\n")
         exit_code = getattr(result, "returncode", 0)
         if exit_code not in (None, 0):
             raise RuntimeError(f"download launch failed (exit {exit_code})")

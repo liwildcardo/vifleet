@@ -347,12 +347,13 @@ class _LaunchSsh:
         self.launch_codes = iter(launch_codes)
         self.poll_output = ""
 
-    def __call__(self, host, username, cmd, timeout=15):
-        if cmd.startswith("command -v"):
+    def __call__(self, host, username, cmd, timeout=15, *, script=None):
+        executed = script if script is not None else cmd
+        if executed.startswith("command -v"):
             return SimpleNamespace(returncode=0, stdout="/usr/bin/curl\n", stderr="")
-        if "/proc/net/dev" in cmd:
+        if "/proc/net/dev" in executed:
             return SimpleNamespace(returncode=0, stdout=self.poll_output, stderr="")
-        if "--interface" in cmd:
+        if "--interface" in executed:
             return SimpleNamespace(
                 returncode=next(self.launch_codes), stdout="", stderr="launch failed"
             )
