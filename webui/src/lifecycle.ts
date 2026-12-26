@@ -4,16 +4,18 @@
  * `beforeunload` makes the browser show its native confirm dialog when the
  * tab is about to close (wording is browser-controlled). `pagehide` fires on
  * a real unload and sends the goodbye beacon, which starts the server-side
- * grace countdown toward exit + BPi restore. A (re)loaded page announces
- * itself with `apiHello`, cancelling that countdown — an F5 refresh must
- * never kill the tool.
+ * grace countdown toward exit + BPi restore. Active simulations defer that
+ * automatic cleanup so downloads continue until the user stops them. A
+ * (re)loaded page announces itself with `apiHello`, cancelling the countdown —
+ * an F5 refresh must never kill the tool.
  */
 
 import { apiGoodbye, apiHello } from './api';
 
 /**
- * The goodbye beacon triggers exit + BPi restore, so it must only go out
- * when the browser has actually shown (or would show) its confirm dialog.
+ * The goodbye beacon triggers automatic exit + BPi restore when no simulation
+ * is active, so it must only go out when the browser has actually shown (or
+ * would show) its confirm dialog.
  * Browsers suppress `beforeunload` dialogs without user activation — e.g. a
  * tab opened and closed without touching the page — and without that
  * confirmation the tool must keep running (spec: never restore unconfirmed).

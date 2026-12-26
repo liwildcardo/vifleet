@@ -208,6 +208,7 @@ class DeviceSession:
         self.captures: dict[str, ops.CaptureRun] = {}
         self._capture_start_reservation: _CaptureStartReservation | None = None
         self.simulations: dict[str, SimulationSession] = {}
+        self._retired_simulations: set[SimulationSession] = set()
         self._vif_statuses: list[dict] = []
         self._wired_statuses: list[dict] = []
         self._report_store: MonitorStore | None = None
@@ -275,7 +276,7 @@ class DeviceSession:
         simulation; the other type keeps downloading.
         """
         sim = simulation if simulation is not None else self.simulations.get(client_type)
-        if sim is None or not sim.running:
+        if sim is None or not getattr(sim, "active", getattr(sim, "running", False)):
             return
         try:
             sim.stop()
@@ -285,6 +286,25 @@ class DeviceSession:
     def _stop_all_simulations(self) -> None:
         for client_type in ("wired", "wireless"):
             self._stop_simulation(client_type)
+        with self._lock:
+            retired = list(self._retired_simulations)
+        for sim in retired:
+            try:
+                sim.stop()
+            except Exception:  # noqa: BLE001 - explicit exit continues other cleanup
+                pass
+
+    def has_active_or_pending_simulation(self) -> bool:
+        """Include current simulations and disconnect teardowns still in flight."""
+        with self._lock:
+            simulations = list(self.simulations.values()) + list(self._retired_simulations)
+        for sim in simulations:
+            try:
+                if getattr(sim, "active", getattr(sim, "running", False)):
+                    return True
+            except Exception:  # noqa: BLE001 - unknown activity blocks automatic cleanup
+                return True
+        return False
 
     def tr(self, key: str, **params: Any) -> str:
         return i18n.tr(key, self.language, **params)
@@ -1241,9 +1261,9 @@ class DeviceSession:
     def disconnect(self) -> None:
         """Desktop _on_disconnect: drop the session view, keep device state.
 
-        The business simulation is driven by this tool's own SSH sessions,
-        so a running simulation is stopped here (its downloads cannot outlive
-        the connection that drives them).
+        A running simulation is stopped as a disconnect safety boundary. This
+        is separate from closing the browser tab, which defers automatic exit
+        while simulations remain active.
         """
         # Invalidate ownership and publish the disconnected view atomically.
         # A replacement attach must wait until these events are ordered, but
@@ -1264,6 +1284,7 @@ class DeviceSession:
             self._report_generation += 1
             self._report_mounts.clear()
             simulations = self.simulations
+            self._retired_simulations.update(simulations.values())
             self.simulations = {}
             poller = self._poller
             wired_poller = self._wired_poller
@@ -1285,7 +1306,12 @@ class DeviceSession:
         # All references belong to the invalidated session. Never look them up
         # again after yielding the lock: a new attach may already own new ones.
         for client_type, simulation in simulations.items():
-            self._stop_simulation(client_type, simulation=simulation)
+            try:
+                self._stop_simulation(client_type, simulation=simulation)
+            finally:
+                if not getattr(simulation, "active", getattr(simulation, "running", False)):
+                    with self._lock:
+                        self._retired_simulations.discard(simulation)
         self._stop_polling(poller, use_current=False)
         self._stop_wired_polling(wired_poller, use_current=False)
 
@@ -2023,6 +2049,7 @@ class DeviceSession:
         route used to emit, so fleet fan-out records them per device and the
         device route keeps its error envelope.
         """
+        self._raise_if_operations_closed()
         if not urls and not url.strip():
             raise SessionError(self.tr("sim_url_required"), code="sim_url_required")
         try:

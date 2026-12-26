@@ -5,7 +5,9 @@ going away) and ``POST /api/hello`` when a page (re)loads. The guard starts a
 grace timer on goodbye and cancels it on hello / ping / any SSE (re)connect,
 so a refresh or another open tab never kills the tool. When the timer fires
 with zero connected clients, the shutdown callback runs — the same cleanup +
-exit semantics as ``POST /api/shutdown``.
+exit semantics as ``POST /api/shutdown``. A caller-supplied activity predicate
+defers this automatic cleanup while simulations are active and rechecks later;
+the explicit shutdown route does not use that deferral.
 """
 
 from __future__ import annotations
@@ -17,9 +19,15 @@ from collections.abc import Callable
 class ShutdownGuard:
     """Grace-timer shutdown with connected-client counting."""
 
-    def __init__(self, on_shutdown: Callable[[], None], grace: float = 10.0) -> None:
+    def __init__(
+        self,
+        on_shutdown: Callable[[], None],
+        grace: float = 10.0,
+        can_auto_shutdown: Callable[[], bool] | None = None,
+    ) -> None:
         self._on_shutdown = on_shutdown
         self._grace = grace
+        self._can_auto_shutdown = can_auto_shutdown
         self._lock = threading.Lock()
         self._timer: threading.Timer | None = None
         self._clients = 0
@@ -86,12 +94,27 @@ class ShutdownGuard:
             timer.cancel()
 
     def _fire(self, timer: threading.Timer) -> None:
+        next_timer: threading.Timer | None = None
         with self._lock:
             if self._timer is not timer:
                 return  # superseded by a newer schedule() or cancelled
             self._timer = None
             if self._clients > 0 or self._stopping:
                 return
-            self._stopping = True
-            self._auto_claimed = True
+            allowed = True
+            if self._can_auto_shutdown is not None:
+                try:
+                    allowed = bool(self._can_auto_shutdown())
+                except Exception:  # noqa: BLE001 - unknown activity must not trigger cleanup
+                    allowed = False
+            if allowed:
+                self._stopping = True
+                self._auto_claimed = True
+            else:
+                next_timer = threading.Timer(self._grace, lambda: self._fire(next_timer))
+                next_timer.daemon = True
+                self._timer = next_timer
+        if next_timer is not None:
+            next_timer.start()
+            return
         self._on_shutdown()

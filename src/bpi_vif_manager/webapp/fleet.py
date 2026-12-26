@@ -767,6 +767,28 @@ class FleetManager:
     # Shutdown
     # ------------------------------------------------------------------
 
+    def has_active_or_pending_simulation(self) -> bool:
+        """True when any existing session has active or retiring simulations."""
+        with self._lock:
+            sessions = list(self._sessions.values())
+        for session in sessions:
+            checker = getattr(session, "has_active_or_pending_simulation", None)
+            if callable(checker):
+                try:
+                    if checker():
+                        return True
+                except Exception:  # noqa: BLE001 - unknown activity blocks automatic cleanup
+                    return True
+                continue
+            simulations = getattr(session, "simulations", {}) or {}
+            retired = getattr(session, "_retired_simulations", set()) or set()
+            if any(
+                bool(getattr(sim, "active", getattr(sim, "running", False)))
+                for sim in list(simulations.values()) + list(retired)
+            ):
+                return True
+        return False
+
     def shutdown_all(self) -> None:
         """Stop monitor sampling + the lifeline, then clean up every existing session."""
         sampler = self._sampler

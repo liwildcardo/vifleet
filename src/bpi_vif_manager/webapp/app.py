@@ -741,7 +741,10 @@ def create_app(fleet: FleetManager) -> FastAPI:
             return
         threading.Thread(target=_cleanup_and_stop, daemon=True).start()
 
-    app.state.shutdown_guard = ShutdownGuard(_begin_shutdown)
+    app.state.shutdown_guard = ShutdownGuard(
+        _begin_shutdown,
+        can_auto_shutdown=lambda: not fleet.has_active_or_pending_simulation(),
+    )
 
     @app.post("/api/shutdown")
     def shutdown() -> JSONResponse:

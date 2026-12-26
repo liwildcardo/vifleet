@@ -312,8 +312,8 @@ export const translations: Translations = {
   exit: { en: 'Exit', zh: '退出' },
   exit_confirm_title: { en: 'Confirm Exit', zh: '退出确认' },
   exit_confirm: {
-    en: 'The app will clean up residual virtual interfaces on the device before exiting. Continue?',
-    zh: '退出时将清理设备上的残留虚拟接口。确定退出吗？',
+    en: 'Exit stops running simulations and cleans up residual virtual interfaces on the device. Continue?',
+    zh: '退出会停止正在运行的仿真，并清理设备上的残留虚拟接口。确定退出吗？',
   },
   exit_started: { en: 'Cleaning up and shutting down...', zh: '正在清理并退出...' },
   exit_done: {
@@ -322,8 +322,8 @@ export const translations: Translations = {
   },
   exit_failed: { en: 'Exit failed: {error}', zh: '退出失败: {error}' },
   close_hint: {
-    en: 'Closing this tab exits the tool and restores the devices. Once you have interacted with the page, the browser asks for confirmation first.',
-    zh: '关闭浏览器标签页将退出工具并恢复设备。页面有过操作后，浏览器会先弹出确认框。',
+    en: 'Closing this tab exits the tool when no simulation is active. Running simulations keep the service alive; reopen the page to stop them. Exit stops simulations and cleans up devices.',
+    zh: '没有运行中的仿真时，关闭标签页会退出工具。仿真运行期间服务会继续运行，可重新打开页面停止；点击退出会停止仿真并清理设备。',
   },
   close_hint_ok: { en: 'Got it', zh: '知道了' },
   cancel: { en: 'Cancel', zh: '取消' },

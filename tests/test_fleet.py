@@ -272,6 +272,18 @@ def test_remove_device_cleans_then_removes(world):
     assert store.get(a) is None and a not in fleet.scope()
 
 
+def test_active_or_pending_simulation_includes_retired_teardown(world):
+    fleet, session = world.fleet, world.fake_a
+    assert fleet.has_active_or_pending_simulation() is False
+    session.simulations = {"wired": type("Sim", (), {"active": True, "running": False})()}
+    assert fleet.has_active_or_pending_simulation() is True
+    session.simulations = {}
+    session._retired_simulations = {type("Sim", (), {"active": True, "running": False})()}
+    assert fleet.has_active_or_pending_simulation() is True
+    session._retired_simulations.clear()
+    assert fleet.has_active_or_pending_simulation() is False
+
+
 def test_remove_device_keeps_record_when_cleanup_fails(world):
     fleet, store, a, fake_session = world.fleet, world.store, world.a, world.fake_a
     fleet.connect_device(a)

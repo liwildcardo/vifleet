@@ -113,3 +113,33 @@ def test_auto_shutdown_is_claimed_before_callback():
 
     assert callback_called.wait(timeout=1.0)
     assert observed == [(0, True)]
+
+
+def test_active_work_defers_auto_shutdown_and_rechecks():
+    fired = Event()
+    active = [True]
+    guard = ShutdownGuard(
+        fired.set,
+        grace=0.03,
+        can_auto_shutdown=lambda: not active[0],
+    )
+
+    guard.schedule()
+
+    assert not fired.wait(timeout=0.12)
+    assert guard.stopping is False
+    active[0] = False
+    assert fired.wait(timeout=1.0)
+
+
+def test_auto_shutdown_predicate_failure_defers_cleanup():
+    fired = Event()
+
+    def broken_predicate():
+        raise RuntimeError("activity state unavailable")
+
+    guard = ShutdownGuard(fired.set, grace=0.03, can_auto_shutdown=broken_predicate)
+    guard.schedule()
+
+    assert not fired.wait(timeout=0.12)
+    assert guard.stopping is False

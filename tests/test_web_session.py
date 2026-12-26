@@ -174,6 +174,35 @@ def test_disconnect_keeps_device_state(monkeypatch):
     assert any("Disconnected" in t for t in log_texts(s))
 
 
+def test_disconnect_keeps_simulation_visible_until_remote_stop_finishes(monkeypatch):
+    s = make_session(monkeypatch)
+    stop_entered = threading.Event()
+    stop_release = threading.Event()
+
+    class BlockingSimulation:
+        active = True
+        running = True
+
+        def stop(self):
+            stop_entered.set()
+            stop_release.wait(timeout=2)
+            self.active = False
+            self.running = False
+
+    sim = BlockingSimulation()
+    s.simulations = {"wired": sim}
+    worker = threading.Thread(target=s.disconnect)
+    worker.start()
+    try:
+        assert stop_entered.wait(timeout=1)
+        assert s.has_active_or_pending_simulation() is True
+    finally:
+        stop_release.set()
+        worker.join(timeout=2)
+    assert s.has_active_or_pending_simulation() is False
+    assert s.simulations == {}
+
+
 # ---------------------------------------------------------------------------
 # VIF creation: locks, limits, batch rhythm
 # ---------------------------------------------------------------------------

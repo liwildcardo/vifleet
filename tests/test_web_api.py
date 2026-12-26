@@ -494,6 +494,62 @@ def test_goodbye_schedules_fire(monkeypatch, tmp_path):
     assert fired.wait(timeout=1.0)
 
 
+def test_goodbye_defers_cleanup_while_simulation_is_active(monkeypatch, tmp_path):
+    from threading import Event
+
+    client = make_client(monkeypatch, tmp_path)
+    guard = client.app.state.shutdown_guard
+    guard._grace = 0.03
+    active = [True]
+    cleanup_calls: list[str] = []
+    stopped = Event()
+    monkeypatch.setattr(
+        client.app.state.fleet,
+        "has_active_or_pending_simulation",
+        lambda: active[0],
+        raising=False,
+    )
+    monkeypatch.setattr(
+        client.app.state.fleet,
+        "shutdown_all",
+        lambda: cleanup_calls.append("cleanup"),
+    )
+    client.app.state.on_shutdown_hook = stopped.set
+
+    assert client.post("/api/goodbye").json()["ok"] is True
+    assert not stopped.wait(timeout=0.12)
+    assert cleanup_calls == []
+    assert guard.stopping is False
+
+    active[0] = False
+    assert stopped.wait(timeout=1.0)
+    assert cleanup_calls == ["cleanup"]
+
+
+def test_explicit_shutdown_stops_even_when_simulation_is_active(monkeypatch, tmp_path):
+    from threading import Event
+
+    client = make_client(monkeypatch, tmp_path)
+    cleanup_calls: list[str] = []
+    stopped = Event()
+    monkeypatch.setattr(
+        client.app.state.fleet,
+        "has_active_or_pending_simulation",
+        lambda: True,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        client.app.state.fleet,
+        "shutdown_all",
+        lambda: cleanup_calls.append("cleanup"),
+    )
+    client.app.state.on_shutdown_hook = stopped.set
+
+    assert client.post("/api/shutdown").json()["ok"] is True
+    assert stopped.wait(timeout=1.0)
+    assert cleanup_calls == ["cleanup"]
+
+
 def test_shutdown_route_still_stops(monkeypatch, tmp_path):
     from threading import Event
 
