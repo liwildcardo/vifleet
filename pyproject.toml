@@ -1,6 +1,6 @@
 [project]
 name = "bpi-vif-manager"
-version = "1.1.1"
+version = "1.1.2"
 description = "VIFLEET — multi-router virtual client fleet console for ImmortalWrt devices"
 requires-python = ">=3.10"
 dependencies = [
