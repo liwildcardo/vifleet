@@ -191,6 +191,21 @@ def test_create_vifs_refused_while_locked(monkeypatch):
     assert manager.created == []
 
 
+def test_scan_refused_while_vif_operation_is_in_progress(monkeypatch):
+    s = make_connected(monkeypatch)
+    s.vif_op_in_progress = True
+
+    def unexpected_scan(_manager, _radio):
+        raise AssertionError("scan must not run during a VIF operation")
+
+    monkeypatch.setattr(ops, "run_scan", unexpected_scan)
+    s.scan("radio0")
+    job = wait_job(_last(s))
+
+    assert job.state == "error"
+    assert "Another VIF operation" in job.error["message"]
+
+
 def test_create_vifs_enforces_max_stas(monkeypatch):
     s = make_session(monkeypatch)
     manager = FakeWirelessManager()

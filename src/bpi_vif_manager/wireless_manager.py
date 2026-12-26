@@ -6,7 +6,7 @@ import logging
 import re
 from collections.abc import Callable
 from subprocess import TimeoutExpired
-from time import monotonic
+from time import monotonic, sleep
 from typing import Any
 
 from bpi_vif_manager.lan_ip import format_lan_ipaddr
@@ -19,6 +19,8 @@ from bpi_vif_manager.webapp.report_model import ClientIdentity, ConfiguredInvent
 
 _DEFAULT_MAX_STAS = 19
 _STA_PROFILE_RESTORE_BUDGET_S = 12
+_SCAN_RETRY_WINDOW_S = 8.0
+_SCAN_RETRY_INTERVAL_S = 0.5
 _logger = logging.getLogger(__name__)
 
 _VIF_NET_RE = re.compile(r"^vif(\d+)_net$")
@@ -188,27 +190,47 @@ class WirelessManager:
     def scan(self, radio_name: str) -> list[ApInfo]:
         """Scan for APs using the specified radio. Returns list of ApInfo."""
         phy_name = self._get_phy_name(radio_name)
-        result = self._client.call("iwinfo", "scan", {"device": phy_name})
-        aps: list[ApInfo] = []
-        if not isinstance(result, dict):
-            return aps
+        deadline = monotonic() + _SCAN_RETRY_WINDOW_S
+        valid_empty = False
+        last_error: Exception | None = None
+        while True:
+            try:
+                result = self._client.call("iwinfo", "scan", {"device": phy_name})
+                if not isinstance(result, dict) or not isinstance(result.get("results"), list):
+                    raise RuntimeError("invalid iwinfo scan response")
+                entries = result["results"]
+                if entries:
+                    aps: list[ApInfo] = []
+                    for entry in entries:
+                        enc = entry.get("encryption", {})
+                        enc_str = self._format_encryption(enc)
+                        uci_enc = self._encryption_to_uci(enc)
+                        aps.append(
+                            ApInfo(
+                                ssid=entry.get("ssid", ""),
+                                bssid=entry.get("bssid", ""),
+                                channel=entry.get("channel", 0),
+                                signal=entry.get("signal", 0),
+                                encryption=enc_str,
+                                frequency=entry.get("mhz") or entry.get("frequency", 0),
+                                uci_encryption=uci_enc,
+                            )
+                        )
+                    return aps
+                valid_empty = True
+                last_error = None
+            except Exception as error:
+                valid_empty = False
+                last_error = error
 
-        for entry in result.get("results", []):
-            enc = entry.get("encryption", {})
-            enc_str = self._format_encryption(enc)
-            uci_enc = self._encryption_to_uci(enc)
-            aps.append(
-                ApInfo(
-                    ssid=entry.get("ssid", ""),
-                    bssid=entry.get("bssid", ""),
-                    channel=entry.get("channel", 0),
-                    signal=entry.get("signal", 0),
-                    encryption=enc_str,
-                    frequency=entry.get("mhz") or entry.get("frequency", 0),
-                    uci_encryption=uci_enc,
-                )
-            )
-        return aps
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                break
+            sleep(min(_SCAN_RETRY_INTERVAL_S, remaining))
+
+        if valid_empty:
+            return []
+        raise RuntimeError("wireless scan returned no usable data") from last_error
 
     def _restart_wireless(self) -> bool:
         """Apply wireless config through the device's supported reload path."""
@@ -220,12 +242,12 @@ class WirelessManager:
                 timeout=30,
             )
         except Exception as error:
-            _logger.warning("wifi reload failed on %s: %s", self._client.host, error)
+            _logger.warning("wifi reload was not confirmed on %s: %s", self._client.host, error)
             return False
         if result.returncode == 0:
             return True
         detail = result.stderr.strip() or result.stdout.strip() or f"exit {result.returncode}"
-        _logger.warning("wifi reload failed on %s: %s", self._client.host, detail)
+        _logger.warning("wifi reload was not confirmed on %s: %s", self._client.host, detail)
         command_missing = result.returncode == 127 or "not found" in detail.lower()
         if not command_missing:
             return False
@@ -373,7 +395,10 @@ class WirelessManager:
                 )
                 self._operation_deleted.discard(cfg.index)
 
-        self._commit_and_restart(on_wireless_commit=confirmed_wireless_commit)
+        self._commit_and_restart(
+            on_wireless_commit=confirmed_wireless_commit,
+            on_restart_unconfirmed=lambda: self._confirm_created_vifs(configs),
+        )
         try:
             for cfg in configs:
                 if cfg.compat_frequency is not None:
@@ -383,6 +408,50 @@ class WirelessManager:
             self.delete_vifs([cfg.index for cfg in configs])
             raise
         self._finish_config_change()
+
+    def _confirm_created_vifs(self, configs: list[VifConfig]) -> bool:
+        """Confirm provisioning independently of the wireless reload exit status."""
+        try:
+            existing = self.discover_existing_vifs()
+        except Exception as error:
+            _logger.warning(
+                "could not confirm created VIF configuration on %s: %s",
+                self._client.host,
+                error,
+            )
+            return False
+        if not all(cfg.index in existing.get(cfg.radio_name, []) for cfg in configs):
+            return False
+
+        try:
+            netdevs = self.get_vif_netdevs()
+        except Exception:
+            netdevs = {}
+        try:
+            statuses = self.get_interface_statuses()
+        except Exception:
+            statuses = {}
+        runtime_present = all(
+            cfg.index in netdevs
+            or bool(
+                statuses.get(cfg.network_name, {}).get("up")
+                or statuses.get(cfg.network_name, {}).get("ip")
+            )
+            for cfg in configs
+        )
+        if runtime_present:
+            _logger.warning(
+                "wireless reload was not confirmed on %s, but VIF creation was confirmed "
+                "in UCI and runtime",
+                self._client.host,
+            )
+        else:
+            _logger.warning(
+                "wireless reload was not confirmed on %s, but VIF creation was confirmed "
+                "in UCI; continuing with association checks",
+                self._client.host,
+            )
+        return True
 
     def cleanup_all_vifs(self) -> None:
         """Remove all VIF configs and restart wireless. Used on exit."""
@@ -762,16 +831,22 @@ class WirelessManager:
                     raise  # Real delete failures must reach the operation result.
 
     def _commit_and_restart(
-        self, on_wireless_commit: Callable[[], None] | None = None
-    ) -> None:
+        self,
+        on_wireless_commit: Callable[[], None] | None = None,
+        on_restart_unconfirmed: Callable[[], bool] | None = None,
+    ) -> bool:
         self._client.uci_commit("wireless")
         if on_wireless_commit is not None:
             on_wireless_commit()
         self._client.uci_commit("network")
         self._client.uci_commit("firewall")
-        if not self._restart_wireless():
+        restart_confirmed = self._restart_wireless()
+        if not restart_confirmed and (
+            on_restart_unconfirmed is None or not on_restart_unconfirmed()
+        ):
             raise RuntimeError("wireless restart did not complete")
         self._restore_sta_profiles()
+        return restart_confirmed
 
     def delete_vif(self, index: int) -> None:
         """Delete a VIF by index, removing all related UCI configs."""

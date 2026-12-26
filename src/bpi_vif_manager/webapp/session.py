@@ -1302,6 +1302,9 @@ class DeviceSession:
             raise SessionError(self.tr("lan_ip_busy"))
         if not self.manager:
             raise SessionError(self.tr("not_connected"))
+        if self.vif_op_in_progress:
+            self.log("WARN", "vif_op_in_progress")
+            raise SessionError(self.tr("vif_op_in_progress"))
         if self.vif_count_for_radio(radio_name) >= self.max_stas:
             # Desktop shows a modal; the frontend renders it from `code`.
             raise SessionError(self.tr("scan_blocked_max_vifs", max=self.max_stas))
